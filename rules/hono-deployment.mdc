@@ -1,0 +1,293 @@
+---
+description: "Hono v4 deployment per runtime: Cloudflare Workers via wrangler.jsonc with compatibility_date >= 2024-09-23 + nodejs_compat + observability.enabled + asset binding (NOT serveStatic), Bun via Bun.serve({fetch: app.fetch}) (NOT {fetch: app}), Deno via Deno.serve(app.fetch) with jsr:@hono/hono import (deno.land/x stale since v4.4.0), Node.js via serve({fetch: app.fetch, port}) from @hono/node-server ^2.0.3 (Node 20+; v2 dropped Node 18 and the /vercel adapter), AWS Lambda via export const handler = handle(app) from hono/aws-lambda (or hono/lambda-edge for CloudFront L@E), Vercel Edge via handle(app) from hono/vercel with runtime='edge', Netlify via hono/netlify. Build pipelines: wrangler deploy (handles esbuild internally), bun build --target bun, esbuild for Lambda zips, tsdown (Rolldown-powered) for library-shaped apps. compatibility_flags=['nodejs_compat'] is the umbrella since v2; specific node modules auto-enable based on compatibility_date. Companion to hono-anti-patterns rule entries 35, 36, 53, 54, 55."
+globs: "wrangler.toml,wrangler.jsonc,wrangler.json,deno.json,deno.jsonc,package.json,Dockerfile,fly.toml,vercel.json,netlify.toml,**/serverless.yml,**/template.yaml"
+alwaysApply: false
+---
+
+# Hono v4 Deployment per Runtime
+
+Cursor: Hono runs unchanged on Workers, Bun, Deno, Node, Vercel Edge, AWS Lambda, Lambda@Edge, Netlify, Fastly. The entry-point shape differs per runtime. Target: `hono ^4.12.19`, `@hono/node-server ^2.0.3` (Node 20+), Wrangler 4.x.
+
+The companion `hono-anti-patterns` rule rejects runtime-specific broken shapes (entries 35, 36, 53, 54, 55).
+
+## Cloudflare Workers (the primary target)
+
+`wrangler.jsonc` (preferred over `.toml` in 2026):
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "my-hono-app",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  "vars": { "ENV": "production" },
+
+  "d1_databases": [{ "binding": "DB", "database_name": "prod", "database_id": "..." }],
+  "kv_namespaces": [{ "binding": "SESSIONS", "id": "..." }],
+  "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "uploads" }],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+    "consumers": [{ "queue": "jobs" }]
+  },
+  "assets": { "directory": "./public", "binding": "ASSETS" }
+}
+```
+
+Entry point:
+
+```ts
+// src/index.ts
+import { Hono } from 'hono'
+
+const app = new Hono<{ Bindings: Env }>()
+app.get('/', (c) => c.json({ ok: true }))
+
+export default {
+  fetch: app.fetch,
+  scheduled: async (event, env, ctx) => { /* ... */ },
+  queue: async (batch, env, ctx) => { /* ... */ },
+} satisfies ExportedHandler<Env>
+```
+
+Commands:
+
+```bash
+wrangler dev               # local Miniflare
+wrangler types             # generate Env from wrangler.jsonc
+wrangler deploy            # ship
+wrangler secret put NAME   # set a secret
+wrangler tail              # follow logs
+wrangler d1 migrations apply DB --remote
+```
+
+Compatibility flag notes: `nodejs_compat` is the umbrella. With `compatibility_date >= 2024-09-23` it implies `nodejs_compat_v2`. Recent dates auto-enable individual node modules (`node:console` from 2025-09-21, `node:vm` from 2025-10-01, `node:child_process` and `node:perf_hooks` from 2026-03-17). NEVER use the legacy `node_compat` flag.
+
+## Bun
+
+```ts
+// src/index.ts
+import { Hono } from 'hono'
+
+const app = new Hono()
+app.get('/', (c) => c.text('Hello'))
+
+export default {
+  port: 3000,
+  fetch: app.fetch,
+}
+
+// or explicit
+Bun.serve({
+  port: 3000,
+  fetch: app.fetch,   // NEVER {fetch: app} - type-mismatched
+})
+```
+
+Build & run:
+
+```bash
+bun run src/index.ts                              # zero-build dev
+bun build src/index.ts --outdir dist --target bun # production build
+bun dist/index.js
+bun test                                          # bun:test runs
+```
+
+WebSocket helper:
+
+```ts
+import { createBunWebSocket } from 'hono/bun'
+import type { ServerWebSocket } from 'bun'
+
+const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
+
+app.get('/ws', upgradeWebSocket((c) => ({
+  onOpen: (evt, ws) => { ws.send('hi') },
+  onMessage: (evt, ws) => { ws.send(`echo: ${evt.data}`) },
+})))
+
+export default { port: 3000, fetch: app.fetch, websocket }
+```
+
+## Deno
+
+```ts
+// src/index.ts
+import { Hono } from 'jsr:@hono/hono'   // NEVER deno.land/x (stale since v4.4.0)
+
+const app = new Hono()
+app.get('/', (c) => c.text('Hello'))
+
+Deno.serve({ port: 3000 }, app.fetch)
+```
+
+`deno.json`:
+
+```json
+{
+  "imports": {
+    "hono": "jsr:@hono/hono",
+    "@/": "./src/"
+  },
+  "tasks": {
+    "dev": "deno run --allow-net src/index.ts",
+    "deploy": "deployctl deploy --project=my-app src/index.ts"
+  }
+}
+```
+
+## Node.js
+
+```ts
+// src/index.ts
+import { Hono } from 'hono'
+import { serve } from '@hono/node-server'
+
+const app = new Hono()
+app.get('/', (c) => c.text('Hello'))
+
+serve({
+  fetch: app.fetch,    // NEVER serve(app) - relies on a type cast that breaks
+  port: 3000,
+})
+```
+
+`@hono/node-server` `^2.0.3` requires **Node 20+** (v2 dropped Node 18) and removed the bundled `/vercel` adapter (use `getRequestListener` if you need to wire Vercel Node manually).
+
+Static files:
+
+```ts
+import { serveStatic } from '@hono/node-server/serve-static'
+app.use('/static/*', serveStatic({ root: './public' }))
+```
+
+WebSocket on Node:
+
+```bash
+npm i @hono/node-ws
+```
+
+```ts
+import { createNodeWebSocket } from '@hono/node-ws'
+const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app })
+// ... routes ...
+const server = serve({ fetch: app.fetch, port: 3000 })
+injectWebSocket(server)
+```
+
+## AWS Lambda
+
+```ts
+// src/index.ts
+import { Hono } from 'hono'
+import { handle } from 'hono/aws-lambda'
+
+const app = new Hono()
+app.get('/', (c) => c.json({ ok: true }))
+
+export const handler = handle(app)
+```
+
+Lambda@Edge (CloudFront):
+
+```ts
+import { handle } from 'hono/lambda-edge'
+export const handler = handle(app)
+```
+
+Build (esbuild):
+
+```bash
+esbuild src/index.ts \
+  --bundle \
+  --platform=node \
+  --target=node20 \
+  --outfile=dist/index.js
+cd dist && zip -r function.zip .
+```
+
+Deploy with SAM, CDK, Serverless Framework, or `aws lambda update-function-code`.
+
+`getConnInfo` for client IP:
+
+```ts
+import { getConnInfo } from 'hono/aws-lambda'
+app.get('/whoami', (c) => c.json(getConnInfo(c)))
+```
+
+## Vercel Edge
+
+```ts
+// app/api/[[...route]]/route.ts (Next.js App Router catch-all)
+import { Hono } from 'hono'
+import { handle } from 'hono/vercel'
+
+export const runtime = 'edge'
+
+const app = new Hono().basePath('/api')
+app.get('/users', (c) => c.json([]))
+
+export const GET = handle(app)
+export const POST = handle(app)
+```
+
+Notes:
+
+- `c.executionCtx.waitUntil` works only on Edge, NOT on Node runtime.
+- Next caching / `revalidate` semantics don't apply to Hono routes. Use `hono/cache` (Cloudflare-backed) or upstream HTTP cache.
+- Server actions don't compose with Hono - keep them in Next, keep API in Hono.
+
+## Netlify
+
+```ts
+import { handle } from 'hono/netlify'
+export default handle(app)
+```
+
+## Build pipelines
+
+| Runtime | Build |
+|---|---|
+| Workers | `wrangler deploy` (handles esbuild internally; no separate build step) |
+| Bun | `bun build src/index.ts --outdir dist --target bun` (or skip - `bun src/index.ts` works) |
+| Deno | No build step; `deno run` directly |
+| Node | TypeScript: `tsc` or `tsx`; production: bundle with `esbuild` / `tsdown` (Rolldown) |
+| Lambda | `esbuild --bundle --platform=node --target=node20` + zip |
+| Vercel Edge | Next.js build pipeline (no separate config needed) |
+
+`tsdown` (Rolldown-powered) is the rising choice for library-shaped Hono apps that need source-map fidelity.
+
+## Pinning summary
+
+```json
+{
+  "dependencies": {
+    "hono": "^4.12.19"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^2.0.3",
+    "wrangler": "^4.0.0"
+  }
+}
+```
+
+Required floors:
+- `hono >= 4.9.7` for CVE-2025-59139 (bodyLimit bypass)
+- `hono >= 4.12.16` for additional bodyLimit hardening against chunked / unknown-length requests
+- `hono >= 4.12.18` if rendering JSX SSR (tag / attribute / CSS injection hardening)
+- Default to `^4.12.19` (latest stable; covers all of the above)
+- `@hono/node-server >= 2.0.0` requires Node 20+
+- `@hono/zod-openapi >= 1.0.0` requires `zod ^4.x` (peer is `^4.0.0` ONLY)
+
+## Common deployment mistakes
+
+- `export default app` on Workers (missing `.fetch`)
+- `Bun.serve({ fetch: app })` (should be `app.fetch`)
+- `serve(app)` on `@hono/node-server` (should be `serve({ fetch: app.fetch })`)
+- `compatibility_flags: ["node_compat"]` (legacy; use `nodejs_compat`)
+- `wrangler.toml` over `wrangler.jsonc` in greenfield (Cloudflare templates moved to JSONC in 2025)
+- `serveStatic` from `hono/cloudflare-workers` (deprecated v4.3.0; use asset binding)
+- `import { Hono } from 'https://deno.land/x/hono/mod.ts'` (use `jsr:@hono/hono` since v4.4.0)
+- `@hono/node-server/vercel` (removed in v2.0.0)

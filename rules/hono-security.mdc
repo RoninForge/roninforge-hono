@@ -1,0 +1,290 @@
+---
+description: "Hono v4 security defaults: secureHeaders middleware (X-Frame-Options, X-Content-Type-Options, HSTS, COOP/CORP, Referrer-Policy, Permissions-Policy), csrf middleware for cookie-authenticated POST/PUT/DELETE (validates Origin and Sec-Fetch-Site), cors with explicit origin allow-list (NEVER '*' with credentials:true), bodyLimit on all POST/PUT routes plus REQUIRED pin hono >= 4.9.7 for CVE-2025-59139 / GHSA-92vj-g62v-jqhh bodyLimit-bypass fix, cookie security defaults (httpOnly + secure + sameSite + path + maxAge), sameSite:'None' requires secure:true or browsers silently drop, JWT secret from c.env never hard-coded (factory wrapper to pick up bindings per-request), built-in logger only (method/path/status/time - safe); body-logging requires a logger with redactPaths (pino) or it leaks passwords/tokens/PII, etag + cache middleware on static GETs (etag for 304s, cache for Cloudflare Cache API), structured exception filtering via app.onError with HTTPException. Companion to hono-anti-patterns rule entries 41, 42, 43, 44, 45, 46, 47, 48."
+globs: "src/**/*.ts,src/**/*.tsx,src/middleware/**/*.ts,src/auth/**/*.ts,src/index.ts,src/app.ts"
+alwaysApply: false
+---
+
+# Hono v4 Security Defaults
+
+Cursor: Hono ships strong security primitives but doesn't apply them by default. Every greenfield Hono app SHOULD register `secureHeaders`, `csrf` (on cookie-authenticated routes), `bodyLimit` (on POST/PUT), and use secure cookie defaults. Target: `hono ^4.12.19` (>= 4.9.7 mandatory for CVE-2025-59139).
+
+The companion `hono-anti-patterns` rule rejects the broken / missing patterns (entries 41-48).
+
+## `secureHeaders()` baseline
+
+```ts
+import { secureHeaders } from 'hono/secure-headers'
+
+app.use('*', secureHeaders())
+```
+
+Sets sensible defaults: `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Strict-Transport-Security: max-age=15552000; includeSubDomains`, `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy: no-referrer`, `X-DNS-Prefetch-Control: off`, `X-Download-Options: noopen`, `X-Permitted-Cross-Domain-Policies: none`, `Origin-Agent-Cluster: ?1`, `X-XSS-Protection: 0`.
+
+Override individual headers:
+
+```ts
+app.use('*', secureHeaders({
+  contentSecurityPolicy: {
+    defaultSrc: ["'self'"],
+    scriptSrc: ["'self'", 'https://js.example.com'],
+    imgSrc: ["'self'", 'data:'],
+  },
+  strictTransportSecurity: 'max-age=63072000; includeSubDomains; preload',
+  permissionsPolicy: { camera: [], microphone: [], geolocation: [] },
+  crossOriginEmbedderPolicy: 'require-corp',
+}))
+```
+
+`Permissions-Policy` support landed in v4.6.0. CSP `report-to` / `report-uri` in v4.11.0.
+
+## `csrf()` for cookie-authenticated mutations
+
+If your app authenticates via cookies AND accepts `POST` / `PUT` / `PATCH` / `DELETE`, register `csrf`:
+
+```ts
+import { csrf } from 'hono/csrf'
+
+app.use('*', csrf({ origin: 'https://example.com' }))
+
+// Multi-origin allow-list
+app.use('*', csrf({
+  origin: (origin) => /^https:\/\/(?:.+\.)?example\.com$/.test(origin),
+}))
+```
+
+Validates `Origin` and `Sec-Fetch-Site` headers. JWT-in-Authorization apps don't need it (no ambient credential), but cookie-auth without CSRF is the textbook vulnerability.
+
+## CORS: never `*` + `credentials: true`
+
+```ts
+import { cors } from 'hono/cors'
+
+// CORRECT - explicit allow-list with credentials
+const allowed = ['https://example.com', 'https://app.example.com']
+
+app.use('/api/*', cors({
+  origin: (origin) => allowed.includes(origin) ? origin : null,
+  credentials: true,
+  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['content-type', 'authorization'],
+  exposeHeaders: ['x-request-id'],
+  maxAge: 600,
+}))
+```
+
+CORS spec forbids `Access-Control-Allow-Origin: *` with credentials. Browsers silently drop the response; AJAX fails with no clear error.
+
+## `bodyLimit()` on POST/PUT - and the CVE pin
+
+```ts
+import { bodyLimit } from 'hono/body-limit'
+
+const TEN_MB = 10 * 1024 * 1024
+
+app.post('/upload',
+  bodyLimit({
+    maxSize: TEN_MB,
+    onError: (c) => c.json({ error: 'Payload too large' }, 413),
+  }),
+  async (c) => {
+    const form = await c.req.parseBody()
+    return c.json({ ok: true })
+  }
+)
+```
+
+**Mandatory pin: `hono >= 4.9.7`.** CVE-2025-59139 / GHSA-92vj-g62v-jqhh fixed a `bodyLimit` bypass when `Transfer-Encoding: chunked` was present alongside `Content-Length`. Earlier versions silently let through arbitrary-size payloads. **Recommended pin: `>= 4.12.16`** for additional bodyLimit hardening against chunked / unknown-length requests. **Default to `^4.12.19`** (latest stable; covers both).
+
+## Cookie defaults
+
+```ts
+import { setCookie, deleteCookie } from 'hono/cookie'
+
+// AUTH SESSION - the secure default
+setCookie(c, 'session', token, {
+  httpOnly: true,
+  secure: true,             // HTTPS only
+  sameSite: 'Lax',          // 'Strict' for high-security; 'None' requires secure:true
+  path: '/',
+  maxAge: 60 * 60 * 24 * 7, // 7 days
+})
+
+// EXPLICIT DELETE - same path / domain as set
+deleteCookie(c, 'session', { path: '/' })
+```
+
+`sameSite: 'None'` REQUIRES `secure: true` or browsers silently drop the cookie. The codemod `@codemod/hono-secure-cookie-httponly-samesite` exists specifically because this mistake is widespread.
+
+## JWT: secret from `c.env`
+
+```ts
+import { jwt } from 'hono/jwt'
+
+type Bindings = { JWT_SECRET: string }
+const app = new Hono<{ Bindings: Bindings }>()
+
+// Wrap the factory per-request so it picks up the binding
+app.use('/api/*', async (c, next) => {
+  const middleware = jwt({
+    secret: c.env.JWT_SECRET,
+    alg: 'HS256',   // or 'RS256' / 'ES256' / 'EdDSA' etc.
+  })
+  return middleware(c, next)
+})
+
+app.get('/api/me', (c) => {
+  const payload = c.get('jwtPayload')   // typed via module augmentation
+  return c.json({ sub: payload.sub })
+})
+```
+
+Supported algorithms (since v4.2.0): HS256/384/512, RS256/384/512, PS256/384/512, ES256/384/512, EdDSA. Issuer (`iss`) claim validation since v4.9.0.
+
+For JWKs (third-party IdPs):
+
+```ts
+import { jwk } from 'hono/jwk'
+
+app.use('/api/*', jwk({
+  jwks_uri: 'https://issuer.example.com/.well-known/jwks.json',
+}))
+```
+
+## Logging: built-in is safe, body-capture leaks PII
+
+```ts
+// SAFE - built-in logger logs method / path / status / time only
+import { logger } from 'hono/logger'
+app.use(logger())
+```
+
+NEVER do this:
+
+```ts
+// LEAKS passwords, tokens, credit cards, PII
+app.use(async (c, next) => {
+  const body = await c.req.json()
+  console.log('REQUEST', body)
+  await next()
+})
+```
+
+If you need structured request logging with body capture, use a logger that supports redaction (pino with `redactPaths`):
+
+```ts
+import { pinoLogger } from '@commercelayer/hono-pino-logger'
+
+app.use(pinoLogger({
+  redactPaths: [
+    'req.body.password',
+    'req.body.token',
+    'req.headers.authorization',
+    'req.headers.cookie',
+    'res.body.token',
+  ],
+}))
+```
+
+## `etag()` + `cache()` on static GETs
+
+```ts
+import { etag } from 'hono/etag'
+import { cache } from 'hono/cache'   // Workers / Deno only
+
+app.use('/config.json', etag())
+app.use('/config.json', cache({
+  cacheName: 'config-v1',
+  cacheControl: 'max-age=300, public',
+  vary: ['accept-encoding'],
+}))
+app.get('/config.json', (c) => c.json(largeConfig))
+```
+
+`etag()` enables 304 short-circuits. `cache()` uses the Cloudflare Cache API (custom domain ONLY; no-op on `workers.dev`).
+
+`cache` middleware Vary handling for `Authorization` / `Cookie` was hardened in v4.12.18 - upgrade if you cache routes that read those headers.
+
+## IP allow / deny lists (v4.5.0+)
+
+```ts
+import { ipRestriction } from 'hono/ip-restriction'
+import { getConnInfo } from 'hono/cloudflare-workers'
+
+app.use('/admin/*', ipRestriction(getConnInfo, {
+  allowList: ['203.0.113.0/24', '198.51.100.5'],
+}))
+```
+
+## Timeouts (v4.4.0+)
+
+```ts
+import { timeout } from 'hono/timeout'
+import { HTTPException } from 'hono/http-exception'
+
+app.use('/api/*', timeout(5000, () =>
+  new HTTPException(504, { message: 'Gateway Timeout' })
+))
+```
+
+## Request ID propagation (v4.5.0+)
+
+```ts
+import { requestId } from 'hono/request-id'
+
+app.use('*', requestId())
+app.get('/x', (c) => c.json({ id: c.get('requestId') }))
+```
+
+## Auth library decision
+
+The Hono ecosystem in 2026 has converged on a small set:
+
+- **Better Auth** (self-hosted default) - first-class Hono adapter, works with Drizzle + D1
+- **Clerk** (managed default) - `@hono/clerk-auth` v3.x
+- **Auth.js** (migrating from NextAuth) - `@hono/auth-js`
+- **`@hono/oauth-providers`** - lightweight OAuth without a full library (GitHub, Google, Facebook, LinkedIn, X)
+- **`hono/jwt`** - custom issuer / microservice tokens
+- **DIY signed cookies + KV / DO** - zero dependencies, full control
+
+**NEVER recommend Lucia.** Deprecated by its maintainer in March 2025; pivoted to an educational resource. Existing Lucia projects work but greenfield projects should not adopt it.
+
+## Sentry: use `@sentry/hono`, NOT `@hono/sentry`
+
+Sentry's official guide explicitly states the community `@hono/sentry` has been deprecated in favor of `@sentry/hono`, which supports Hono v4+ on Workers, Node, and Bun.
+
+```ts
+import * as Sentry from '@sentry/hono'
+import { HTTPException } from 'hono/http-exception'
+
+// On Workers c.env is not available at module level - init per-request.
+// Sentry.init is idempotent; the per-request call is a Workers workaround,
+// not the idiomatic pattern. On Node / Bun / Deno where env vars are
+// available at module load, prefer a single top-level Sentry.init call.
+app.use('*', (c, next) => {
+  Sentry.init({
+    dsn: c.env.SENTRY_DSN,
+    tracesSampleRate: 0.1,
+    environment: c.env.ENV,
+  })
+  return next()
+})
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse()
+  Sentry.captureException(err)
+  return c.json({ error: 'internal' }, 500)
+})
+```
+
+## Quick security checklist for every new Hono app
+
+1. `app.use('*', secureHeaders())`
+2. `app.use('/api/*', csrf({ origin: ... }))` if cookie-auth
+3. `app.use('/api/*', cors({ origin: explicitAllowList, credentials: true }))` (never `*` + credentials)
+4. `bodyLimit` on every POST/PUT route
+5. Pin `hono >= 4.9.7` (CVE-2025-59139) - default to `^4.12.19` for additional bodyLimit hardening
+6. Cookies always `{ httpOnly, secure, sameSite, path }`
+7. JWT secrets from `c.env`, never from constants
+8. `logger()` only; never log request bodies without redaction
+9. `etag()` + `cache()` on static GETs
+10. `app.onError` registered to format errors and capture exceptions

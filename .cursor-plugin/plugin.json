@@ -1,0 +1,34 @@
+{
+  "name": "roninforge-hono",
+  "version": "1.0.0",
+  "description": "Hono 4.x (TypeScript edge web framework) rules for Cursor. Pinned to hono ^4.12.19, @hono/zod-validator ^0.8.0, @hono/zod-openapi ^1.4.0 (zod ^4.x peer), @hono/node-server ^2.0.3 (Node 20+). Leads with v4-era APIs that pre-2025 LLMs miss: c.json() always returns TypedResponse (since v4.3.0), validator throws HTTPException instead of returning, getCookie/setCookie from hono/cookie (c.req.cookie removed), c.env property access (c.env() function removed), stream/streamText/streamSSE from hono/streaming (c.stream removed), showRoutes from hono/dev (app.showRoutes removed), getConnInfo helper for runtime IP, fire(app) from hono/service-worker (app.fire deprecated v4.8.0), Workers Static Assets binding (serveStatic from hono/cloudflare-workers deprecated v4.3.0), JSR @hono/hono on Deno (deno.land/x stale v4.4.0+), @hono/node-server v2 requires Node 20+. Catches 50+ regressions including Express-style res.json()/req.params/(req,res,next)/(err,req,res,next)/bodyParser leakage, npm cors over hono/cors, supertest over app.request, c.req.body over awaited c.req.json(), forgotten import type on hc<AppType> (the #1 RPC bundle-bloat pitfall), Rails-style controllers losing path-param type inference, exporting app before chain finishes (drops RPC types), zValidator placement after handler (TS error), c.notFound() breaking RPC type union, raw new Response() in handlers breaking RPC, relative URL passed to hc(), untyped c.userId = inline assignments (no Variables generic), c.executionCtx.waitUntil throwing on Bun, process.env in Workers (should be c.env), fs/path imports in Workers, node_compat vs nodejs_compat, missing waitUntil for fire-and-forget, unawaited c.env.DB.prepare().run(), no secureHeaders middleware, no csrf middleware on POST, cors origin '*' with credentials, missing bodyLimit + CVE-2025-59139, cookie missing httpOnly/secure/sameSite, SameSite=None without Secure, PII in logger, no etag/cache on GET, hard-coded JWT secret, JSON build in memory instead of streamSSE, sub-app notFound that never fires, trailing-slash inconsistency, double next() call, basePath used as statement, throw redirect/throw error patterns leaking from SvelteKit prompts, Lucia auth (deprecated 2025-03, recommend Better Auth or Clerk), @hono/sentry (deprecated, use @sentry/hono), wrangler.toml over wrangler.jsonc on greenfield, missing nodejs_compat flag, hono/cache on workers.dev subdomain (no-op), @hono/zod-openapi paired with zod 3.x (peer is ^4 only), Prisma + Hyperdrive without driver adapter, RPC at 30+ routes without TypeScript project references (tsserver hits 8-minute builds). NO Hono v5 references (none exists; latest stable is v4.12.19).",
+  "author": {
+    "name": "RoninForge",
+    "url": "https://roninforge.org"
+  },
+  "homepage": "https://github.com/RoninForge/roninforge-hono",
+  "repository": "https://github.com/RoninForge/roninforge-hono",
+  "license": "MIT",
+  "categories": [
+    "framework",
+    "typescript",
+    "edge",
+    "backend"
+  ],
+  "keywords": [
+    "hono",
+    "hono-v4",
+    "typescript",
+    "cloudflare-workers",
+    "bun",
+    "deno",
+    "vercel-edge",
+    "aws-lambda",
+    "drizzle",
+    "zod-validator",
+    "zod-openapi",
+    "rpc",
+    "edge-functions",
+    "anti-patterns"
+  ]
+}

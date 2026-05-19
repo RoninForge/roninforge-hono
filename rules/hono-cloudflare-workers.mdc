@@ -1,0 +1,274 @@
+---
+description: "Hono v4 on Cloudflare Workers: wrangler.jsonc (preferred over wrangler.toml in 2026 Cloudflare examples), compatibility_date >= 2024-09-23 with compatibility_flags ['nodejs_compat'] (umbrella; auto-enables nodejs_compat_v2; do NOT use the legacy 'node_compat'), Bindings type generic mirroring wrangler.jsonc (D1Database, KVNamespace, R2Bucket, Queue, Hyperdrive, Fetcher, secrets, vars), c.env access NEVER process.env, c.executionCtx.waitUntil(promise) for fire-and-forget background work (kills the request context as soon as Response returns otherwise), executionCtx is a THROWING getter so wrap in try/catch when writing runtime-portable code (throws on Bun and Next.js App Router), Workers Static Assets via [assets] binding NOT deprecated serveStatic from hono/cloudflare-workers (deprecated v4.3.0), all D1 .run()/.first()/.all() must be awaited, WebSocket upgrade must forward to a Durable Object for multi-client coordination, hono/cache middleware works ONLY on custom domain (no-op on workers.dev subdomain), compress middleware is no-op (CF compresses), hyperdrive for Postgres on Workers, Prisma + Hyperdrive REQUIRES @prisma/adapter-pg (local Hyperdrive lacks SSL, breaks Neon in wrangler dev), export default { fetch: app.fetch } NEVER export default app. Companion to hono-anti-patterns rule entries 15, 19, 32, 34, 35, 36, 37, 38, 39, 41, 55."
+globs: "src/**/*.ts,worker/**/*.ts,workers/**/*.ts,wrangler.toml,wrangler.jsonc,wrangler.json,**/cloudflare-env.d.ts,**/worker-configuration.d.ts"
+alwaysApply: false
+---
+
+# Hono v4 on Cloudflare Workers
+
+Cursor: Workers is the primary Hono target. The runtime is workerd (a V8 isolate), not Node. There is no filesystem, no `process.env` by default, and the request context dies the moment the Response is returned. Target: `hono ^4.12.19`, Wrangler 4.x.
+
+The companion `hono-anti-patterns` rule rejects the broken shapes (entries 15, 19, 32, 34, 35, 36, 37, 38, 39, 41, 55).
+
+## `wrangler.jsonc` (preferred over `wrangler.toml` in 2026)
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "my-hono-app",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  "vars": { "ENV": "production" },
+
+  "d1_databases": [
+    { "binding": "DB", "database_name": "prod", "database_id": "..." }
+  ],
+  "kv_namespaces": [
+    { "binding": "SESSIONS", "id": "..." }
+  ],
+  "r2_buckets": [
+    { "binding": "UPLOADS", "bucket_name": "uploads" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+    "consumers": [{ "queue": "jobs" }]
+  },
+  "hyperdrive": [
+    { "binding": "HYPERDRIVE", "id": "..." }
+  ],
+
+  "assets": { "directory": "./public", "binding": "ASSETS" }
+}
+```
+
+JSONC supports `// comments`. Cloudflare publishes new examples in JSONC since 2025.
+
+## Compatibility flags
+
+`nodejs_compat` is the umbrella flag. With `compatibility_date >= 2024-09-23` it implies `nodejs_compat_v2`. Recent dates auto-enable individual node modules:
+
+- `>= 2025-09-21`: `node:console`
+- `>= 2025-10-01`: `node:vm`
+- `>= 2026-03-17`: `node:child_process`, `node:perf_hooks`
+
+NEVER use the legacy `node_compat` flag. Wrangler still suggests it in some templates; the current flag is `nodejs_compat`.
+
+## Typed Bindings generic
+
+Mirror `wrangler.jsonc` in your `Bindings` type. Generate the binding types with `wrangler types`:
+
+```bash
+wrangler types
+```
+
+This emits `worker-configuration.d.ts`:
+
+```ts
+interface Env {
+  DB: D1Database
+  SESSIONS: KVNamespace
+  UPLOADS: R2Bucket
+  JOBS: Queue<unknown>
+  HYPERDRIVE: Hyperdrive
+  ASSETS: Fetcher
+  ENV: string
+}
+```
+
+Use it as the `Bindings` generic:
+
+```ts
+import { Hono } from 'hono'
+
+const app = new Hono<{ Bindings: Env }>()
+
+app.get('/u/:id', async (c) => {
+  const row = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?')
+    .bind(c.req.param('id'))
+    .first()
+  return c.json(row)
+})
+
+export default { fetch: app.fetch }
+```
+
+## Env access: `c.env`, NEVER `process.env`
+
+```ts
+// CORRECT
+const secret = c.env.JWT_SECRET
+
+// WRONG
+const secret = process.env.JWT_SECRET   // undefined on Workers
+```
+
+Secrets are added via `wrangler secret put JWT_SECRET`. They appear on `c.env` typed if you ran `wrangler types`.
+
+## `c.executionCtx.waitUntil()` for fire-and-forget
+
+Workers kill the request context as soon as the Response is returned. Background work after the response REQUIRES `waitUntil`.
+
+```ts
+app.post('/event', async (c) => {
+  const body = await c.req.json()
+  c.executionCtx.waitUntil(sendAnalytics(body))   // safe
+  return c.json({ ok: true })
+})
+```
+
+**Portability gotcha:** `c.executionCtx` is a THROWING getter, not undefined. Truthy-check crashes on Bun and Next.js App Router. Wrap in try/catch for portable code:
+
+```ts
+try {
+  c.executionCtx.waitUntil(p)
+} catch {
+  void p   // no executionCtx on this runtime
+}
+```
+
+## Static Assets, NOT `serveStatic`
+
+```jsonc
+// wrangler.jsonc
+{
+  "assets": { "directory": "./public", "binding": "ASSETS" }
+}
+```
+
+```ts
+// Serve everything under /static/* from the bound asset directory
+app.get('/static/*', (c) => c.env.ASSETS.fetch(c.req.raw))
+```
+
+`serveStatic` from `hono/cloudflare-workers` is deprecated since v4.3.0 (Workers Sites is sunset). Asset binding is the path forward.
+
+## D1: always await
+
+```ts
+// CORRECT
+await c.env.DB.prepare('INSERT INTO users (name) VALUES (?)').bind(name).run()
+
+// CORRECT - batch
+await c.env.DB.batch([
+  c.env.DB.prepare('INSERT INTO users (name) VALUES (?)').bind('A'),
+  c.env.DB.prepare('INSERT INTO users (name) VALUES (?)').bind('B'),
+])
+```
+
+`.run()`, `.first()`, `.all()`, `.batch()`, `.dump()` all return Promises. Unawaited writes may be cancelled when the worker terminates after Response.
+
+## D1 + Drizzle (the canonical stack)
+
+```ts
+import { drizzle, DrizzleD1Database } from 'drizzle-orm/d1'
+
+type Bindings = { DB: D1Database }
+type Variables = { db: DrizzleD1Database }
+
+const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+
+app.use('*', async (c, next) => {
+  c.set('db', drizzle(c.env.DB))
+  await next()
+})
+
+app.get('/users', async (c) => {
+  const rows = await c.var.db.select().from(users).all()
+  return c.json(rows)
+})
+```
+
+## Hyperdrive (Postgres pooled TCP)
+
+```ts
+import { Pool } from '@neondatabase/serverless'
+
+app.get('/x', async (c) => {
+  const pool = new Pool({ connectionString: c.env.HYPERDRIVE.connectionString })
+  const { rows } = await pool.query('SELECT * FROM users LIMIT 10')
+  return c.json(rows)
+})
+```
+
+**Prisma + Hyperdrive gotcha:** you MUST use `@prisma/adapter-pg`. Local Hyperdrive does NOT support SSL, which breaks Neon and most cloud Postgres in `wrangler dev`.
+
+## WebSockets via Durable Objects
+
+A Worker isolate is ephemeral. Multi-client WebSocket coordination requires a Durable Object as the single coordination point.
+
+```ts
+// wrangler.jsonc
+// "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "ChatRoom" }] }
+
+app.get('/ws/:room', async (c) => {
+  if (c.req.header('upgrade') !== 'websocket') return c.text('expected ws', 426)
+  const id = c.env.ROOM.idFromName(c.req.param('room'))
+  const stub = c.env.ROOM.get(id)
+  return stub.fetch(c.req.raw)
+})
+```
+
+## `hono/cache` only works on custom domains
+
+```ts
+import { cache } from 'hono/cache'
+
+app.get('/heavy',
+  cache({ cacheName: 'v1', cacheControl: 'max-age=3600' }),
+  heavyHandler
+)
+```
+
+Cache API is unavailable on `workers.dev` subdomains - the middleware is a no-op. Deploy to a custom domain for caching to take effect.
+
+## `compress` middleware is a no-op on Workers
+
+```ts
+import { compress } from 'hono/compress'
+app.use(compress())   // no-op on CF Workers; CF handles encoding
+```
+
+Skip on Workers entirely. Use on Bun / Node / Deno where you control the response encoding.
+
+## Module export
+
+```ts
+// CORRECT - ES Module Worker
+const app = new Hono<{ Bindings: Env }>()
+
+export default {
+  fetch: app.fetch,
+  scheduled: async (event, env, ctx) => { /* ... */ },
+  queue: async (batch: MessageBatch, env, ctx) => { /* ... */ },
+  email: async (message, env, ctx) => { /* ... */ },
+} satisfies ExportedHandler<Env>
+```
+
+Workers expects `{ fetch }`. The full ES Module form lets you add `scheduled` / `queue` / `email` siblings without restructuring.
+
+## `getConnInfo` for client IP (v4.5.0+ per adapter)
+
+```ts
+import { getConnInfo } from 'hono/cloudflare-workers'
+
+app.get('/whoami', (c) => {
+  const info = getConnInfo(c)
+  return c.json({ ip: info.remote.address, port: info.remote.port })
+})
+```
+
+Available adapters: `hono/cloudflare-workers`, `hono/cloudflare-pages`, `hono/aws-lambda`, `hono/lambda-edge`, `hono/vercel`, `hono/netlify`, `hono/deno`, `hono/bun`, `@hono/node-server`.
+
+## Quick reference: `wrangler dev` vs `wrangler deploy`
+
+```bash
+wrangler dev                # local Miniflare with bindings
+wrangler types              # generate Bindings type from config
+wrangler deploy             # ship to Cloudflare
+wrangler tail               # follow production logs
+wrangler secret put X       # add a secret
+wrangler d1 migrations apply DB --remote
+```

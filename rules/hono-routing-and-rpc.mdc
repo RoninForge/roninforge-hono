@@ -1,0 +1,234 @@
+---
+description: "Hono v4 routing and RPC: chained route definitions are LOAD-BEARING for type inference (statement form throws the type away), sub-app composition via app.route('/prefix', subApp) MUST also be chained for RPC to see the merged schema, app.basePath('/api') is immutable and must be chained, app.route + app.use prefix overlap causes double execution (fix: mount middleware inside the sub-app), trimTrailingSlash / appendTrailingSlash from hono/trailing-slash for slash normalization, app.notFound only fires on the top-level Hono (sub-app notFound is dead code), hc<typeof app>(baseUrl) RPC client requires absolute URL, import type AppType for client (value-import drags server bundle into browser; #1 bundle-size pitfall), InferRequestType / InferResponseType for TanStack Query / SWR integration, parseResponse client utility, $path() method (v4.12+), 30+ routes hit tsserver slowdown - migrate to TypeScript project references, c.notFound() and raw new Response() do NOT type into the RPC client (use c.json(..., status) instead), Factory createHandlers for code organization without losing path-param inference, route helper functions matchedRoutes / routePath / baseRoutePath / basePath from hono/route. Target hono ^4.12.19. Companion to hono-anti-patterns rule entries 25, 26, 27, 29, 30, 31, 32, 50, 52, 53."
+globs: "src/**/*.ts,src/**/*.tsx,src/routes/**/*,src/api/**/*,src/server/**/*,src/client/**/*,routes/**/*"
+alwaysApply: false
+---
+
+# Hono v4 Routing and RPC
+
+Cursor: Hono RPC is the killer feature - end-to-end type safety with no codegen. But it is fragile: routes MUST be chained, sub-apps MUST be chained, client imports MUST be `import type`. Target: `hono ^4.12.19`.
+
+The companion `hono-anti-patterns` rule rejects the broken shapes (entries 25, 26, 27, 29, 30, 31, 32, 50, 52, 53).
+
+## Chained routes - the load-bearing rule
+
+```ts
+// Server
+import { Hono } from 'hono'
+import { zValidator } from '@hono/zod-validator'
+import { z } from 'zod'
+
+const userSchema = z.object({ name: z.string().min(1) })
+
+const app = new Hono()
+  .get('/users', (c) => c.json([{ id: 1, name: 'Jane' }]))
+  .post('/users', zValidator('json', userSchema), (c) =>
+    c.json(c.req.valid('json'), 201)
+  )
+  .get('/users/:id', (c) => c.json({ id: c.req.param('id') }))
+
+export type AppType = typeof app
+export default app
+```
+
+Each `.get`/`.post`/`.put`/`.delete`/`.patch`/`.options`/`.all`/`.route`/`.basePath` returns a new Hono with the route added to its type. Calling them as statements throws the type away.
+
+## Sub-app composition
+
+Build sub-apps and mount them with `.route('/prefix', sub)`. CHAIN the `.route()` calls too.
+
+```ts
+// src/routes/users.ts
+const users = new Hono()
+  .get('/', (c) => c.json([] as User[]))
+  .get('/:id', (c) => c.json({ id: c.req.param('id') }))
+export default users
+
+// src/routes/posts.ts
+const posts = new Hono()
+  .get('/', (c) => c.json([] as Post[]))
+export default posts
+
+// src/index.ts
+import users from './routes/users'
+import posts from './routes/posts'
+
+const app = new Hono()
+  .route('/users', users)
+  .route('/posts', posts)
+
+export type AppType = typeof app
+export default app
+```
+
+## `basePath` is immutable
+
+```ts
+// CORRECT - chained
+const api = new Hono()
+  .basePath('/api')
+  .get('/users', (c) => c.json([]))
+
+export type ApiType = typeof api   // routes are namespaced /api/users in the type
+```
+
+`basePath` returns a NEW Hono with the prefix baked into its type. Statement form throws the prefix away (anti-pattern 53).
+
+## Avoiding double-execution on `app.use` + `app.route` overlap
+
+When the same prefix is used for both `app.use(prefix, mw)` and `app.route(prefix, subApp)`, the middleware fires twice. Mount middleware INSIDE the sub-app.
+
+```ts
+// AVOID
+app.use('/api', authMiddleware)
+app.route('/api', apiApp)   // authMiddleware fires twice
+
+// CORRECT
+apiApp.use('*', authMiddleware)
+app.route('/api', apiApp)
+```
+
+## Sub-app `notFound` is dead code
+
+Only the top-level `app.notFound` handler fires. Sub-app `notFound` calls are silently ignored.
+
+```ts
+// CORRECT
+const app = new Hono()
+  .route('/users', users)
+  .route('/posts', posts)
+  .notFound((c) => c.json({ error: 'not found' }, 404))
+  .onError((err, c) => {
+    if (err instanceof HTTPException) return err.getResponse()
+    return c.json({ error: 'internal' }, 500)
+  })
+```
+
+## Trailing-slash normalization
+
+Hono treats `/users` and `/users/` as different routes by default.
+
+```ts
+import { trimTrailingSlash } from 'hono/trailing-slash'
+// or: import { appendTrailingSlash } from 'hono/trailing-slash'
+
+app.use(trimTrailingSlash())
+```
+
+## RPC client (`hc`)
+
+```ts
+// client.ts
+import type { AppType } from '../server/app'   // TYPE-ONLY import (load-bearing)
+import { hc } from 'hono/client'
+
+const client = hc<AppType>('https://api.example.com')
+
+const res = await client.users.$get()
+if (res.ok) {
+  const users = await res.json()   // typed
+}
+
+const created = await client.users.$post({ json: { name: 'Jane' } })
+// validation errors throw at runtime via zValidator's HTTPException
+```
+
+**Typed base URL (v4.11.0+):**
+
+```ts
+const client = hc<AppType, 'https://api.example.com'>('https://api.example.com')
+// $url() now infers the absolute URL
+```
+
+**`$path()` method (v4.12.0+):**
+
+```ts
+const path = client.users[':id'].$path({ id: '123' })   // '/users/123'
+```
+
+## Why `import type` is load-bearing
+
+```ts
+// WRONG - drags server-only modules into the client bundle
+import { type AppType, default as app } from '../server/app'
+
+// CORRECT - bundler erases the import
+import type { AppType } from '../server/app'
+```
+
+A value-import pulls `drizzle-orm`, `node:crypto`, `fs`, native deps into the browser bundle. Reports of 8-minute CI builds and unusably slow autocomplete trace back here. This is the #1 RPC bundle-bloat pitfall (anti-pattern 32).
+
+## Returning typed responses from handlers
+
+```ts
+// CORRECT - RPC client gets the typed body shape
+app.get('/u/:id', (c) => {
+  if (!found) return c.json({ error: 'not found' as const }, 404)
+  return c.json({ user } as const, 200)
+})
+```
+
+Use `c.json(obj, status)` with `as const` discriminated unions to get typed error responses on the RPC client. Errors from `app.onError` are NOT inferred (anti-pattern 29).
+
+## TanStack Query / SWR integration
+
+```ts
+import type { InferRequestType, InferResponseType } from 'hono/client'
+
+type CreateUserReq = InferRequestType<typeof client.users.$post>
+type UsersRes = InferResponseType<typeof client.users.$get>
+
+// vanilla TanStack Query
+const usersQuery = useQuery({
+  queryKey: ['users'],
+  queryFn: async () => {
+    const res = await client.users.$get()
+    return res.json()
+  },
+})
+```
+
+For a thinner setup, community helpers exist: `hono-rpc-query` (TanStack), `hono-rpc-swr` (SWR).
+
+## Code organization without losing types: `factory.createHandlers`
+
+```ts
+import { createFactory } from 'hono/factory'
+const factory = createFactory<{ Bindings: Bindings }>()
+
+export const getBookHandlers = factory.createHandlers((c) => {
+  const id = c.req.param('id')   // typed
+  return c.json({ id })
+})
+
+// Mount
+app.get('/books/:id', ...getBookHandlers)
+```
+
+This preserves path-param inference that Rails-style controllers lose (anti-pattern 27).
+
+## Route helpers (v4.8.0+)
+
+```ts
+import { matchedRoutes, routePath, baseRoutePath, basePath } from 'hono/route'
+
+app.use(async (c, next) => {
+  await next()
+  console.log({
+    matched: matchedRoutes(c),      // routes that matched in order
+    path: routePath(c),             // current route's path
+    base: baseRoutePath(c),         // sub-app's prefix
+    full: basePath(c),              // full path including basePath
+  })
+})
+```
+
+## When RPC inference hits tsserver slowdown
+
+Reports of 8-minute CI builds and unusable autocomplete at 30+ chained routes. Mitigation (in order of impact):
+
+1. **TypeScript project references** - move the server into its own tsconfig project so `tsc` materializes types into `.d.ts` once and `tsserver` reads cached output.
+2. **Split into multiple sub-apps** - `hc<UsersApp>` and `hc<PostsApp>` separately instead of one `hc<RootApp>`.
+3. **Specify type arguments manually** when chaining many `.get`/`.post`.
+
+Canonical write-up: catalins.tech/hono-rpc-in-monorepos

@@ -1,0 +1,224 @@
+---
+description: "Hono v4 validation: @hono/zod-validator ^0.8.0 is the default (peer hono >=4.10.0, peer zod ^3.25.0 || ^4.0.0) accessed via zValidator('json' | 'form' | 'query' | 'param' | 'header' | 'cookie', schema) as a route argument (NEVER app.use), c.req.valid('json') for typed access, validators THROW on invalid input in v4 (v3 returned a response), @hono/zod-openapi ^1.4.0 for schema-derived OpenAPI (CAUTION: peers on zod ^4.0.0 ONLY, will not work with zod 3.x), @hono/standard-validator for library-agnostic Standard Schema (Zod / Valibot / ArkType / TypeBox / Typia), @hono/valibot-validator for bundle-size-sensitive Workers, hono/validator built-in for custom logic without a schema lib (returns Response on failure). Decision tree: greenfield REST -> zValidator + Zod, want OpenAPI docs from schema -> @hono/zod-openapi + Scalar, edge-bundle-sensitive -> @hono/valibot-validator. Companion to hono-anti-patterns rule entries 28, 58."
+globs: "src/**/*.ts,routes/**/*.ts,api/**/*.ts,handlers/**/*.ts"
+alwaysApply: false
+---
+
+# Hono v4 Validators
+
+Cursor: validation in Hono is per-route, type-flowing, and library-agnostic. The default is `@hono/zod-validator` with Zod; `@hono/zod-openapi` extends it to generate OpenAPI docs from the same schema. Target: `hono ^4.12.19`, `@hono/zod-validator ^0.8.0`, `@hono/zod-openapi ^1.4.0`, `zod ^4.0.0` (or ^3.25.0+ for `@hono/zod-validator` only).
+
+The companion `hono-anti-patterns` rule rejects the broken placements (entries 28, 58).
+
+## `@hono/zod-validator` (the default)
+
+```ts
+import { Hono } from 'hono'
+import { zValidator } from '@hono/zod-validator'
+import { z } from 'zod'
+
+const createUserSchema = z.object({
+  name: z.string().min(1),
+  email: z.string().email(),
+})
+
+const app = new Hono()
+  .post('/users', zValidator('json', createUserSchema), (c) => {
+    const body = c.req.valid('json')   // typed { name: string; email: string }
+    return c.json({ id: 1, ...body }, 201)
+  })
+```
+
+**Targets:**
+
+```ts
+zValidator('json',   schema)   // JSON body
+zValidator('form',   schema)   // multipart / urlencoded body
+zValidator('query',  schema)   // ?q=...
+zValidator('param',  schema)   // /:id
+zValidator('header', schema)   // request headers
+zValidator('cookie', schema)   // cookie header
+```
+
+**Access:**
+
+```ts
+const body = c.req.valid('json')
+const params = c.req.valid('param')
+const query = c.req.valid('query')
+```
+
+Multiple validators per route:
+
+```ts
+app.post('/u/:id',
+  zValidator('param', z.object({ id: z.string().uuid() })),
+  zValidator('json', createUserSchema),
+  (c) => {
+    const { id } = c.req.valid('param')
+    const body = c.req.valid('json')
+    return c.json({ id, ...body })
+  }
+)
+```
+
+## Placement rule: validator as ROUTE argument, NEVER as `app.use`
+
+```ts
+// CORRECT
+app.post('/users', zValidator('json', schema), handler)
+
+// WRONG - lost inference, TS error on c.req.valid('json')
+app.use('/users', zValidator('json', schema))
+app.post('/users', handler)
+```
+
+The validator contributes to the per-route type. Registering as global middleware breaks inference: `c.req.valid('json')` becomes `never`. (Anti-pattern 28.)
+
+## On validation failure
+
+In v4, validators THROW `HTTPException(400, ...)` instead of returning a response. Handle via `app.onError` for custom shapes:
+
+```ts
+import { HTTPException } from 'hono/http-exception'
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse()
+  console.error(err)
+  return c.json({ error: 'internal' }, 500)
+})
+```
+
+Custom error response from the validator itself:
+
+```ts
+app.post('/users',
+  zValidator('json', schema, (result, c) => {
+    if (!result.success) {
+      return c.json({ error: 'validation failed', issues: result.error.issues }, 422)
+    }
+  }),
+  handler
+)
+```
+
+## `@hono/zod-openapi` (Zod + auto OpenAPI doc)
+
+Use when you want runtime validation AND an OpenAPI doc from one schema. Replaces the base `Hono` class with `OpenAPIHono`.
+
+```ts
+import { OpenAPIHono, createRoute, z } from '@hono/zod-openapi'
+
+const UserSchema = z.object({
+  id: z.string().uuid().openapi({ example: 'a3b4...' }),
+  name: z.string().openapi({ example: 'Jane' }),
+})
+
+const route = createRoute({
+  method: 'post',
+  path: '/users',
+  request: {
+    body: {
+      content: {
+        'application/json': { schema: z.object({ name: z.string() }) },
+      },
+    },
+  },
+  responses: {
+    201: {
+      content: { 'application/json': { schema: UserSchema } },
+      description: 'Created',
+    },
+    422: {
+      content: { 'application/json': { schema: z.object({ error: z.string() }) } },
+      description: 'Validation failed',
+    },
+  },
+})
+
+const app = new OpenAPIHono()
+app.openapi(route, (c) => {
+  const body = c.req.valid('json')
+  return c.json({ id: 'u_1', name: body.name }, 201)
+})
+
+app.doc('/openapi.json', {
+  openapi: '3.1.0',
+  info: { title: 'API', version: '1.0.0' },
+})
+```
+
+**Important pin gotcha:** `@hono/zod-openapi ^1.4.0` peers on `zod ^4.0.0` ONLY. A project pinned to `zod 3.x` cannot use it. Either:
+
+- Upgrade to `zod ^4.0.0`, OR
+- Use `@hono/zod-validator ^0.8.0` (still accepts `zod ^3.25.0 || ^4.0.0`) and hand-roll the OpenAPI doc with the `hono-openapi` (rhinobase) middleware.
+
+## OpenAPI UI
+
+Two popular options. Scalar is preferred in 2026 (cleaner UI, better dark mode).
+
+```ts
+import { swaggerUI } from '@hono/swagger-ui'
+app.get('/docs', swaggerUI({ url: '/openapi.json' }))
+
+// or
+import { apiReference } from '@scalar/hono-api-reference'
+app.get('/docs', apiReference({ spec: { url: '/openapi.json' } }))
+```
+
+## `@hono/standard-validator` (Standard Schema, library-agnostic)
+
+For projects that want library-agnostic validators (Zod, Valibot, ArkType, TypeBox, Typia all interop via Standard Schema). Available since Hono v4.7.0.
+
+```ts
+import { sValidator } from '@hono/standard-validator'
+import { object, string } from 'valibot'
+
+app.post('/users', sValidator('json', object({ name: string() })), (c) => {
+  const body = c.req.valid('json')
+  return c.json(body)
+})
+```
+
+## `@hono/valibot-validator` (small bundle)
+
+For Workers where bundle size matters. Valibot is ~10x smaller than Zod per function used.
+
+```ts
+import { vValidator } from '@hono/valibot-validator'
+import { object, string } from 'valibot'
+
+app.post('/users', vValidator('json', object({ name: string() })), (c) => {
+  return c.json(c.req.valid('json'))
+})
+```
+
+## `hono/validator` (built-in, no schema lib)
+
+For custom logic that does not fit a schema lib. Returns a `Response` directly on failure.
+
+```ts
+import { validator } from 'hono/validator'
+
+app.post('/u', validator('json', (value, c) => {
+  if (typeof value.name !== 'string') {
+    return c.json({ error: 'name required' }, 400)
+  }
+  return value as { name: string }
+}), (c) => {
+  const body = c.req.valid('json')   // typed { name: string }
+  return c.json(body)
+})
+```
+
+## Decision tree
+
+| Need | Pick |
+|---|---|
+| Greenfield REST API, ship now | `@hono/zod-validator` + `zod ^4` |
+| Public docs needed from schema | `@hono/zod-openapi` + `zod ^4` + Scalar |
+| Locked to `zod 3.x` and need OpenAPI | `@hono/zod-validator` + `hono-openapi` (rhinobase) |
+| Edge bundle-sensitive | `@hono/valibot-validator` |
+| TS-types-as-schema, no runtime parse cost | `@hono/typia-validator` (compile-time gen) |
+| Library-agnostic across team preferences | `@hono/standard-validator` |
+| Custom rules that do not fit a schema lib | `hono/validator` (built-in) |

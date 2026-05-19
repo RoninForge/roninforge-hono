@@ -1,0 +1,287 @@
+---
+description: "Hono v4 error handling: HTTPException from hono/http-exception is the canonical throw (with message or custom res), app.onError global handler that returns err.getResponse() for HTTPException, app.notFound for 404s (only top-level fires; sub-app notFound is dead code), typed RPC errors via discriminated unions (c.json({ error } as const, 400)) since the RPC client does NOT infer types from app.onError (issue #4270), Sentry integration via @sentry/hono (the community @hono/sentry is deprecated by Sentry), structured logging with hono/logger (built-in is safe) and pino with redactPaths for body capture, validator errors throw HTTPException(400) in v4 (in v3 they returned a response), the unique gotcha that c.json(error) inside zValidator's onError can replace the default 400 with a 422. Companion to hono-anti-patterns rule entries 4, 7, 29."
+globs: "src/**/*.ts,routes/**/*.ts,api/**/*.ts,middleware/**/*.ts,src/index.ts,src/app.ts"
+alwaysApply: false
+---
+
+# Hono v4 Error Handling
+
+Cursor: errors in Hono flow through `HTTPException`, `app.onError`, and `app.notFound`. The RPC client does NOT infer types from `app.onError` - typed errors over RPC require discriminated unions returned from handlers. Target: `hono ^4.12.19`.
+
+The companion `hono-anti-patterns` rule rejects the Express 4-arg middleware shape (entry 4), `c.notFound()` in RPC routes (entry 29), and unhandled `c.req.json()` (entry 7).
+
+## `HTTPException` (the canonical throw)
+
+```ts
+import { HTTPException } from 'hono/http-exception'
+
+// Simple
+throw new HTTPException(401, { message: 'Unauthorized' })
+
+// With custom Response
+throw new HTTPException(403, {
+  res: c.json({ error: 'forbidden', reason: 'insufficient role' }, 403),
+})
+
+// With WWW-Authenticate-style cause
+throw new HTTPException(401, {
+  message: 'Unauthorized',
+  cause: { type: 'token_expired' },
+})
+```
+
+The throw can come from anywhere in the chain - middleware, handler, sub-app. `app.onError` catches it.
+
+## `app.onError` global handler
+
+```ts
+import { HTTPException } from 'hono/http-exception'
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return err.getResponse()
+  }
+
+  // Unexpected error - log and return 500
+  console.error('Unhandled', err)
+  return c.json({ error: 'Internal Server Error' }, 500)
+})
+```
+
+`onError` MUST be registered AFTER routes (Hono middleware runs in registration order, but `onError` is special and fires on any throw). Convention: place it last in the bootstrap.
+
+## `app.notFound` for 404s
+
+```ts
+app.notFound((c) => c.json({ error: 'Not Found', path: c.req.path }, 404))
+```
+
+ONLY the top-level `app.notFound` fires. Sub-app `notFound` is silently dead code:
+
+```ts
+// AVOID - users.notFound never runs
+const users = new Hono()
+users.notFound((c) => c.json({ error: 'no user route' }, 404))
+const app = new Hono().route('/users', users)
+```
+
+## Typed errors over RPC
+
+The RPC client does NOT infer error responses from `app.onError`, `app.notFound`, or middleware throws. To get typed errors on the client, return error responses from handlers with discriminated unions:
+
+```ts
+app.post('/users', async (c) => {
+  if (!input.valid) {
+    return c.json({ error: 'invalid' as const }, 400)
+  }
+  if (await isDuplicate(input.email)) {
+    return c.json({ error: 'duplicate' as const }, 409)
+  }
+  const user = await create(input)
+  return c.json({ user } as const, 201)
+})
+```
+
+```ts
+// Client
+const res = await client.users.$post({ json: { name: 'X', email: 'x@x.com' } })
+
+if (res.status === 201) {
+  const { user } = await res.json()   // typed
+} else if (res.status === 400) {
+  const { error } = await res.json()   // 'invalid'
+} else if (res.status === 409) {
+  const { error } = await res.json()   // 'duplicate'
+}
+```
+
+`as const` is required for the literal to flow through.
+
+## Validator errors throw
+
+In Hono v4, `@hono/zod-validator` (and friends) THROW `HTTPException(400)` on invalid input. In v3 they returned a response. `app.onError` MUST be registered or the throw propagates as 500.
+
+```ts
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return err.getResponse()
+  }
+  return c.json({ error: 'internal' }, 500)
+})
+```
+
+To customize validator error responses:
+
+```ts
+import { zValidator } from '@hono/zod-validator'
+
+app.post('/users',
+  zValidator('json', userSchema, (result, c) => {
+    if (!result.success) {
+      return c.json({
+        error: 'validation_failed',
+        issues: result.error.issues,
+      }, 422)
+    }
+  }),
+  handler
+)
+```
+
+The validator's third argument bypasses the default 400 throw with your custom response.
+
+## Sentry via `@sentry/hono` (NEVER `@hono/sentry`)
+
+The community `@hono/sentry` middleware has been deprecated by Sentry in favor of the official `@sentry/hono`:
+
+```ts
+import * as Sentry from '@sentry/hono'
+
+// On Workers c.env is not available at module level - init per-request.
+// Sentry.init is idempotent; the per-request call is a Workers workaround,
+// not the idiomatic pattern. On Node / Bun / Deno where env vars are
+// available at module load, prefer a single top-level Sentry.init call.
+app.use('*', (c, next) => {
+  Sentry.init({
+    dsn: c.env.SENTRY_DSN,
+    tracesSampleRate: 0.1,
+    environment: c.env.ENV,
+  })
+  return next()
+})
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse()
+
+  Sentry.captureException(err, {
+    tags: { route: c.req.routePath },
+    extra: { url: c.req.url, method: c.req.method },
+  })
+
+  return c.json({ error: 'internal' }, 500)
+})
+```
+
+Sentry skips 3xx/4xx automatically; only 5xx and uncaught throws are reported.
+
+## Structured logging
+
+Built-in:
+
+```ts
+import { logger } from 'hono/logger'
+app.use(logger())
+// logs:  -->  GET /users 200 12ms
+```
+
+Production-grade JSON with redaction (pino):
+
+```ts
+import { pinoLogger } from '@commercelayer/hono-pino-logger'
+
+app.use(pinoLogger({
+  level: c.env.LOG_LEVEL ?? 'info',
+  redactPaths: [
+    'req.body.password',
+    'req.headers.authorization',
+    'req.headers.cookie',
+    'res.body.token',
+  ],
+}))
+```
+
+Use a custom middleware for per-request log context:
+
+```ts
+type Variables = { log: { reqId: string } }
+const app = new Hono<{ Variables: Variables }>()
+
+app.use('*', async (c, next) => {
+  const reqId = c.req.header('x-request-id') ?? crypto.randomUUID()
+  c.set('log', { reqId })
+  c.header('x-request-id', reqId)
+  await next()
+})
+```
+
+## Error response shape: pick one and stick to it
+
+A reasonable convention:
+
+```ts
+type ApiError = {
+  error: string            // machine-readable code: 'validation_failed' | 'unauthorized' | ...
+  message?: string         // human-readable text
+  issues?: unknown         // optional structured details (validation issues, etc.)
+  requestId?: string       // tied to the x-request-id header for support
+}
+```
+
+```ts
+app.onError((err, c) => {
+  const reqId = c.get('log')?.reqId
+  if (err instanceof HTTPException) {
+    return err.getResponse()
+  }
+  return c.json<ApiError>({
+    error: 'internal_error',
+    message: 'Something went wrong',
+    requestId: reqId,
+  }, 500)
+})
+```
+
+## Common throws
+
+```ts
+// Auth
+throw new HTTPException(401, { message: 'Unauthorized' })
+throw new HTTPException(403, { message: 'Forbidden' })
+
+// Validation (let zValidator throw; do not throw 400 yourself when a validator is in play)
+
+// Not found
+throw new HTTPException(404, { message: 'Not Found' })
+
+// Conflict
+throw new HTTPException(409, { message: 'Already Exists' })
+
+// Payload too large (also covered by bodyLimit middleware)
+throw new HTTPException(413, { message: 'Payload Too Large' })
+
+// Rate limit
+throw new HTTPException(429, {
+  res: c.json({ error: 'rate_limited' }, 429, { 'retry-after': '60' }),
+})
+
+// Gateway timeout (covered by timeout middleware)
+throw new HTTPException(504, { message: 'Gateway Timeout' })
+```
+
+## `app.notFound` placement
+
+```ts
+const app = new Hono()
+  .use('*', logger())
+  .use('*', secureHeaders())
+  .route('/users', users)
+  .route('/posts', posts)
+  .notFound((c) => c.json({ error: 'not_found' }, 404))
+  .onError((err, c) => {
+    if (err instanceof HTTPException) return err.getResponse()
+    return c.json({ error: 'internal' }, 500)
+  })
+
+export default app
+```
+
+## Quick reference
+
+| Situation | Response |
+|---|---|
+| Throw from anywhere | `throw new HTTPException(status, { message })` |
+| Catch in handler, return JSON | `app.onError((err, c) => err.getResponse())` |
+| 404 catch-all | `app.notFound((c) => c.json(...))` |
+| Typed RPC error | `return c.json({ error: 'x' as const }, status)` |
+| Validator custom error | `zValidator('json', schema, (result, c) => ...)` |
+| Capture to Sentry | `@sentry/hono` + `Sentry.captureException(err)` inside `app.onError` |

@@ -1,0 +1,27 @@
+{
+  "name": "hono-correct-sample",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Gold-standard Hono v4 on Cloudflare Workers with D1 + Drizzle, zValidator, secureHeaders + csrf + cors + bodyLimit, typed RPC, app.onError + app.notFound. Mirror this shape in production.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "hono": "^4.12.19",
+    "@hono/zod-validator": "^0.8.0",
+    "drizzle-orm": "^0.45.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.7.0",
+    "@cloudflare/workers-types": "^4.0.0",
+    "drizzle-kit": "^0.30.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0",
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,242 @@
+---
+description: "Hono v4 JSX: hono/jsx for server-side rendering (zero deps, ~14KB framework, JSX components return HtmlEscapedString | Promise<HtmlEscapedString>), tsconfig 'jsx': 'react-jsx' + 'jsxImportSource': 'hono/jsx', hono/jsx-renderer middleware for layouts with optional streaming, hono/jsx/streaming with Suspense for partial hydration, hono/jsx/dom for client components (2.8KB Brotli vs React 47.8KB) with React-compatible hooks (useState / useEffect / useContext / useCallback / useMemo / useLayoutEffect / useFormStatus / useActionState / useOptimistic since v4.5.0), FC<Props> does NOT include children implicitly (use PropsWithChildren<P>), HonoX for mixed SSR + island hydration (app/islands/ or $Component.tsx auto-hydrate), htmx integration via JSX fragment returns, JSX SSR security: v4.12.16+ has tag-name validation, v4.12.14+ has attribute-name validation, v4.12.18+ has CSS declaration injection hardening - MUST be on >= 4.12.18 if using JSX SSR. Companion to hono-anti-patterns rule entry 22."
+globs: "**/*.tsx,**/*.jsx,**/jsx-runtime.ts,src/components/**/*,src/views/**/*,src/islands/**/*,app/islands/**/*"
+alwaysApply: false
+---
+
+# Hono v4 JSX
+
+Cursor: Hono ships its own JSX runtime - zero dependencies, server-side, with optional client hydration. Target: `hono ^4.12.19` (mandatory `>= 4.12.18` if using JSX SSR for security hardening).
+
+The companion `hono-anti-patterns` rule rejects the v3-era `FC` children pattern (entry 22).
+
+## Setup
+
+`tsconfig.json`:
+
+```jsonc
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx"
+  }
+}
+```
+
+For the client runtime (`hono/jsx/dom`), use a separate tsconfig project or override per-file:
+
+```tsx
+/** @jsxImportSource hono/jsx/dom */
+```
+
+## Server-side JSX (the simple case)
+
+```tsx
+import { Hono } from 'hono'
+
+const app = new Hono()
+
+app.get('/', (c) => c.html(<h1>Hello</h1>))
+
+export default app
+```
+
+JSX components return `HtmlEscapedString | Promise<HtmlEscapedString>`. Plain functions, no classes:
+
+```tsx
+const Card = ({ title, body }: { title: string; body: string }) => (
+  <article>
+    <h2>{title}</h2>
+    <p>{body}</p>
+  </article>
+)
+```
+
+## `FC` does NOT include children automatically
+
+```tsx
+// WRONG (v3-era pattern; LLMs still emit it)
+import type { FC } from 'hono/jsx'
+const Layout: FC = (props) => (
+  <html><body>{props.children}</body></html>
+)
+```
+
+```tsx
+// CORRECT
+import type { PropsWithChildren } from 'hono/jsx'
+const Layout = ({ children }: PropsWithChildren) => (
+  <html><body>{children}</body></html>
+)
+
+// or with additional props
+const Layout = ({ title, children }: PropsWithChildren<{ title: string }>) => (
+  <html><head><title>{title}</title></head><body>{children}</body></html>
+)
+```
+
+## `jsxRenderer` middleware for layouts
+
+```tsx
+import { jsxRenderer } from 'hono/jsx-renderer'
+
+app.use('*', jsxRenderer(({ children }) => (
+  <html>
+    <head><title>My App</title></head>
+    <body>{children}</body>
+  </html>
+)))
+
+app.get('/', (c) => c.render(<h1>Hello</h1>))
+```
+
+Per-request layout customization:
+
+```tsx
+app.use('*', jsxRenderer(({ children }, c) => (
+  <html>
+    <head><title>{c.get('pageTitle') ?? 'Default'}</title></head>
+    <body>{children}</body>
+  </html>
+)))
+
+app.get('/about', (c) => {
+  c.set('pageTitle', 'About')
+  return c.render(<h1>About</h1>)
+})
+```
+
+## Streaming JSX with Suspense
+
+```tsx
+import { Suspense } from 'hono/jsx'
+
+const SlowComponent = async () => {
+  const data = await fetchSlowData()
+  return <pre>{JSON.stringify(data)}</pre>
+}
+
+app.get('/', (c) => c.render(
+  <Suspense fallback={<p>Loading...</p>}>
+    <SlowComponent />
+  </Suspense>
+))
+```
+
+Enable streaming on the renderer:
+
+```tsx
+app.use('*', jsxRenderer(
+  ({ children }) => <html><body>{children}</body></html>,
+  { stream: true }
+))
+```
+
+CSP nonce option (v4.8.0+):
+
+```tsx
+app.use('*', jsxRenderer(layout, {
+  stream: true,
+  docType: '<!DOCTYPE html>',
+}))
+```
+
+## Client-side JSX (`hono/jsx/dom`)
+
+Same JSX runtime works in the browser. ~2.8KB Brotli vs React's ~47.8KB. React-compatible hooks.
+
+```tsx
+/** @jsxImportSource hono/jsx/dom */
+import { render } from 'hono/jsx/dom'
+import { useState } from 'hono/jsx'
+
+function Counter() {
+  const [n, setN] = useState(0)
+  return <button onClick={() => setN(n + 1)}>Count: {n}</button>
+}
+
+render(<Counter />, document.getElementById('root')!)
+```
+
+Available hooks: `useState`, `useEffect`, `useContext`, `useCallback`, `useMemo`, `useLayoutEffect`, `useRef`, `useReducer`, `useTransition`, `useDeferredValue`, `useSyncExternalStore`, plus React 19 family (`useFormStatus`, `useActionState`, `useOptimistic`) since v4.5.0.
+
+## HonoX (islands architecture)
+
+For mixed SSR + selective client hydration, use HonoX. Components in `app/islands/` or named `$Component.tsx` are auto-hydrated; everything else is server-only.
+
+```tsx
+// app/islands/Counter.tsx (client-hydrated automatically)
+import { useState } from 'hono/jsx'
+
+export default function Counter() {
+  const [n, setN] = useState(0)
+  return <button onClick={() => setN(n + 1)}>{n}</button>
+}
+
+// app/routes/index.tsx (server-rendered)
+import Counter from '../islands/Counter'
+export default function Page() {
+  return <div><h1>Welcome</h1><Counter /></div>
+}
+```
+
+Current HonoX: `honox ^0.1.55` (alpha). Closest thing to Next.js / SvelteKit in the Hono world.
+
+## htmx integration
+
+Pattern: handlers return JSX fragments; htmx swaps them into the DOM.
+
+```tsx
+app.get('/users', (c) => c.html(
+  <ul>
+    {users.map((u) => <li key={u.id} hx-get={`/users/${u.id}`}>{u.name}</li>)}
+  </ul>
+))
+
+app.get('/users/:id', (c) => c.html(
+  <article>
+    <h2>{user.name}</h2>
+    <button hx-delete={`/users/${user.id}`} hx-swap="outerHTML">Delete</button>
+  </article>
+))
+```
+
+`hx-*` attributes pass through; no special escaping needed. Yusuke Wada documented the htmx + Cloudflare Workers stack at blog.yusu.ke/hono-htmx-cloudflare.
+
+## When to use which
+
+| Use case | Tool |
+|---|---|
+| Marketing site, dashboard, htmx-friendly internal tool | `hono/jsx` + `jsxRenderer` (+ optional htmx) |
+| A few interactive widgets on a server-rendered page | `hono/jsx/dom` mounted directly, OR HonoX islands |
+| Mixed SSR + multiple islands | HonoX |
+| Full SPA with routing, suspense, data fetching | Pick a real frontend framework (SvelteKit / Remix / React Router 7) and keep Hono as the API layer via RPC |
+
+## Security: pin `>= 4.12.18` for JSX SSR
+
+JSX SSR hardening landed in three patch releases. If you render JSX from request data, you MUST be on `hono >= 4.12.18`:
+
+- v4.12.16: JSX tag-name validation, `bodyLimit()` bypass fix
+- v4.12.14: JSX attribute-name validation
+- v4.12.18: CSS declaration injection in JSX SSR style objects
+
+Earlier versions allow attacker-controlled tag / attribute / CSS injection if user input feeds JSX.
+
+## Setting cookies / headers from JSX routes
+
+JSX returning a Promise plays well with `c.set` / `c.header`:
+
+```tsx
+app.get('/', async (c) => {
+  c.header('cache-control', 'public, max-age=60')
+  return c.render(<HomePage />)
+})
+```
+
+## Common mistakes
+
+- Importing `FC` and expecting children (anti-pattern 22). Use `PropsWithChildren`.
+- Mixing `hono/jsx` (server) and `react` (client) imports - use `hono/jsx/dom` for client.
+- Forgetting `Suspense` around async components that you want to stream.
+- Rendering large lists without `key` props (React-like warning).
+- Using `dangerouslySetInnerHTML` for trusted content - prefer `html\`...\`` from `hono/html` which auto-escapes.

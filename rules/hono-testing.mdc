@@ -1,0 +1,277 @@
+---
+description: "Hono v4 testing: app.request(input, init?, env?, ctx?) is the universal pattern that works on every runtime (no server needed, no mocking), testClient(app) from hono/testing gives the typed RPC client shape for tests (requires chained route definitions for type inference), Vitest + @cloudflare/vitest-pool-workers runs tests inside the real workerd runtime via Miniflare for D1/KV/R2/Queues/DO with real bindings (isolated per-test-file storage; only correct way to test Workers + D1), applyD1Migrations in beforeAll for D1 fixture setup, bun:test on Bun (Jest-compatible, zero config, identical app.request pattern), supertest is WRONG (Express paradigm needs a Node server; Hono apps are Fetch handlers), snapshot testing on response.json() and OpenAPI doc, mocking c.env via the third arg of app.request, testing executionCtx.waitUntil via a manual ExecutionContext. Companion to hono-anti-patterns rule entry 12."
+globs: "**/*.test.ts,**/*.test.tsx,**/*.spec.ts,**/*.spec.tsx,vitest.config.ts,vitest.config.js,**/test/**/*.ts,**/tests/**/*.ts,**/__tests__/**/*.ts"
+alwaysApply: false
+---
+
+# Hono v4 Testing
+
+Cursor: Hono apps are `(req: Request) => Response`. There is no Node-server-required test setup. The universal pattern is `await app.request(input)`. Target: `hono ^4.12.19`.
+
+The companion `hono-anti-patterns` rule rejects the `supertest` pattern (entry 12).
+
+## `app.request()` - universal
+
+Works on every runtime. No mocking. No server. Fast.
+
+```ts
+import { describe, it, expect } from 'vitest'
+import app from '../src'
+
+describe('GET /', () => {
+  it('returns hello', async () => {
+    const res = await app.request('/')
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('Hello')
+  })
+
+  it('echoes JSON', async () => {
+    const res = await app.request('/echo', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Jane' }),
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ name: 'Jane' })
+  })
+})
+```
+
+With Workers bindings (the 3rd arg):
+
+```ts
+const res = await app.request('/users/1', {}, { DB: env.DB })
+```
+
+With `ExecutionContext`:
+
+```ts
+const ctx = {
+  waitUntil: () => {},
+  passThroughOnException: () => {},
+} as ExecutionContext
+
+const res = await app.request('/event', {
+  method: 'POST',
+  body: JSON.stringify({}),
+}, env, ctx)
+```
+
+## `testClient(app)` - typed RPC tests
+
+Same proxy shape as `hc()`, but calls go through `app.request` directly. No network. Routes MUST be chained for type inference (same rule as RPC).
+
+```ts
+import { testClient } from 'hono/testing'
+
+const client = testClient(app)
+
+it('lists users', async () => {
+  const res = await client.users.$get()
+  expect(res.status).toBe(200)
+  const users = await res.json()   // typed
+  expect(users).toHaveLength(0)
+})
+
+it('creates a user', async () => {
+  const res = await client.users.$post({ json: { name: 'Jane' } })
+  expect(res.status).toBe(201)
+})
+```
+
+Pass env + ctx as additional args:
+
+```ts
+const client = testClient(app, { DB: env.DB }, ctx)
+```
+
+## Vitest + `@cloudflare/vitest-pool-workers` for Workers
+
+Runs tests inside the actual workerd runtime via Miniflare. REQUIRED to test D1, KV, R2, Queues, Durable Objects with real bindings.
+
+```ts
+// vitest.config.ts
+import { defineWorkersConfig } from '@cloudflare/vitest-pool-workers/config'
+
+export default defineWorkersConfig({
+  test: {
+    poolOptions: {
+      workers: {
+        wrangler: { configPath: './wrangler.jsonc' },
+      },
+    },
+  },
+})
+```
+
+```ts
+// src/index.test.ts
+import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
+import { describe, it, expect } from 'vitest'
+import app from '../src'
+
+describe('worker', () => {
+  it('handles request', async () => {
+    const ctx = createExecutionContext()
+    const res = await app.fetch(new Request('http://x/'), env, ctx)
+    await waitOnExecutionContext(ctx)
+    expect(res.status).toBe(200)
+  })
+})
+```
+
+Isolated per-test-file storage: D1 / KV / DO state resets between files. This is the only correct way to test a Workers + D1 Hono app.
+
+## D1 fixtures via Drizzle migrations
+
+```ts
+import { applyD1Migrations, env } from 'cloudflare:test'
+import { beforeAll } from 'vitest'
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS)
+})
+```
+
+`TEST_MIGRATIONS` is wired up in `wrangler.jsonc`:
+
+```jsonc
+"vars": {
+  "TEST_MIGRATIONS": "./drizzle"
+}
+```
+
+## Bun
+
+```ts
+import { describe, it, expect } from 'bun:test'
+import app from '../src'
+
+describe('GET /', () => {
+  it('returns hello', async () => {
+    const res = await app.request('/')
+    expect(res.status).toBe(200)
+  })
+})
+```
+
+Zero config. Run with `bun test`. Pattern is identical to Vitest.
+
+## Snapshot testing
+
+```ts
+it('response shape is stable', async () => {
+  const res = await app.request('/users/1')
+  expect(await res.json()).toMatchSnapshot()
+})
+
+// OpenAPI snapshot - catches accidental schema changes
+it('openapi shape is stable', async () => {
+  const res = await app.request('/openapi.json')
+  expect(await res.json()).toMatchSnapshot()
+})
+```
+
+## Testing middleware (auth, etc.)
+
+```ts
+it('rejects unauthenticated requests', async () => {
+  const res = await app.request('/api/me')
+  expect(res.status).toBe(401)
+})
+
+it('accepts valid bearer token', async () => {
+  const res = await app.request('/api/me', {
+    headers: { authorization: `Bearer ${validToken}` },
+  })
+  expect(res.status).toBe(200)
+})
+```
+
+## Testing validators
+
+```ts
+it('rejects invalid JSON', async () => {
+  const res = await app.request('/users', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{ malformed',
+  })
+  expect(res.status).toBe(400)
+})
+
+it('rejects schema violations', async () => {
+  const res = await app.request('/users', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '' }),   // empty string fails schema
+  })
+  expect(res.status).toBe(400)
+})
+```
+
+## Testing background work (`waitUntil`)
+
+```ts
+import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
+
+it('writes analytics in waitUntil', async () => {
+  const ctx = createExecutionContext()
+  const res = await app.fetch(
+    new Request('http://x/event', {
+      method: 'POST',
+      body: JSON.stringify({ event: 'click' }),
+    }),
+    env, ctx
+  )
+  expect(res.status).toBe(200)
+
+  // Run any pending waitUntil promises to completion
+  await waitOnExecutionContext(ctx)
+
+  const written = await env.DB.prepare('SELECT * FROM analytics').first()
+  expect(written).toBeDefined()
+})
+```
+
+## NEVER use `supertest`
+
+```ts
+// WRONG
+import request from 'supertest'
+request(app).get('/').expect(200)
+```
+
+`supertest` wraps a Node HTTP server. Hono apps don't need one. The runtime mismatch fails on any non-Node target. Use `app.request()` or `testClient(app)`.
+
+## Per-test database isolation
+
+For tests that mutate state, use unique IDs or a per-test cleanup. Workers Vitest pool isolates STORAGE between files; within a file you still need fixture discipline.
+
+```ts
+let userId: string
+
+beforeEach(async () => {
+  userId = crypto.randomUUID()
+})
+
+afterEach(async () => {
+  await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run()
+})
+```
+
+## E2E / load testing
+
+`app.request()` covers unit and integration tests. For full E2E against a deployed Worker, use Playwright or k6. For load tests, `wrk` / `oha` / `vegeta` against the deployed URL.
+
+## Quick reference
+
+| What you want | How |
+|---|---|
+| Quick handler test | `await app.request('/path')` |
+| Typed RPC-style test | `testClient(app).users.$get()` |
+| With env bindings | `app.request(url, init, env, ctx)` |
+| Real D1 / KV / R2 / DO | Vitest + `@cloudflare/vitest-pool-workers` |
+| `waitUntil` finishing | `await waitOnExecutionContext(ctx)` |
+| Apply D1 migrations | `applyD1Migrations(env.DB, env.TEST_MIGRATIONS)` |
+| Bun runner | `bun:test` + identical `app.request` pattern |

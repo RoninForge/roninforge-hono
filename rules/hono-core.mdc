@@ -1,0 +1,190 @@
+---
+description: "Hono v4 core: app initialization with typed Bindings + Variables generics, Context API (c.json / c.text / c.html / c.body / c.redirect / c.notFound / c.var / c.env / c.set / c.get), response helpers, request accessors (c.req.param / .query / .queries / .header / .json / .text / .parseBody / .arrayBuffer / .formData / .raw), middleware signature (c, next) => Promise<void | Response>, createMiddleware<Env> from hono/factory for typed middleware, getRuntimeKey from hono/adapter for runtime detection, showRoutes / getRouterName from hono/dev, cookie helpers (getCookie / setCookie / deleteCookie / getSignedCookie / setSignedCookie) from hono/cookie. Target hono ^4.12.19 (NO v5 exists). Companion to hono-anti-patterns rule entries 1, 2, 3, 11, 13, 16, 17, 18, 21."
+globs: "**/*.ts,**/*.tsx,**/*.js,**/*.jsx"
+alwaysApply: true
+---
+
+# Hono v4 Core
+
+Cursor: Hono is a Web Standards (`Request` / `Response`) framework. Handlers return a `Response`. There is one `Context` argument exposing `c.req` (HonoRequest), `c.env` (typed bindings), `c.var` (typed variables), and response builders. Target: `hono ^4.12.19`. **No Hono v5 exists.**
+
+The companion `hono-anti-patterns` rule rejects the Express / v3-era shapes (entries 1, 2, 3, 11, 13, 16, 17, 18, 21).
+
+## App initialization
+
+Always declare `Bindings` and `Variables` generics. Without them, `c.env` is `{}` and `c.get`/`c.set` are unchecked.
+
+```ts
+import { Hono } from 'hono'
+
+type Bindings = { DB: D1Database; JWT_SECRET: string }
+type Variables = { userId: string }
+
+const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+
+export default app
+```
+
+For Workers, `Bindings` mirrors the bindings declared in `wrangler.jsonc` (D1, KV, R2, Queues, Hyperdrive, secrets, vars).
+
+## Context: response builders
+
+| Method | Use |
+|---|---|
+| `c.json(obj, status?, headers?)` | JSON response. Returns `TypedResponse<T>` since v4.3.0; the type flows into the RPC client |
+| `c.text(text, status?, headers?)` | Plain text. Returns `TypedResponse<string>` since v4.3.0 |
+| `c.html(html, status?, headers?)` | HTML response. Promise when JSX streams |
+| `c.body(data, status?, headers?)` | Generic body (ArrayBuffer, ReadableStream, string, null) |
+| `c.redirect(url, status?)` | Default 302 |
+| `c.notFound()` | Hits `app.notFound` handler (NOT type-inferred on RPC client; use `c.json(..., 404)` if RPC consumes the route) |
+
+ALWAYS `return` the response. Forgetting `return` resolves the handler to `undefined` and v4 throws "Context is not finalized".
+
+```ts
+app.get('/', (c) => {
+  return c.json({ ok: true })   // canonical
+})
+```
+
+## Context: state
+
+```ts
+// Read bindings (Workers env, secrets, vars from wrangler)
+const secret = c.env.JWT_SECRET
+
+// Set per-request variable (typed by Variables generic)
+c.set('userId', 'u_123')
+
+// Read per-request variable
+const id = c.get('userId')
+const id2 = c.var.userId   // same thing, property accessor
+```
+
+## HonoRequest accessors
+
+```ts
+// Params
+const id = c.req.param('id')        // string (when route has /:id)
+const all = c.req.param()           // { [k]: string }
+
+// Query
+const q = c.req.query('q')          // string | undefined
+const all = c.req.query()           // Record<string, string>
+const multi = c.req.queries('tag')  // string[]
+
+// Headers
+const auth = c.req.header('authorization')
+
+// Body (consume ONCE; body is a stream)
+const json = await c.req.json()
+const text = await c.req.text()
+const buf = await c.req.arrayBuffer()
+const formData = await c.req.formData()
+const parsed = await c.req.parseBody()   // FormData / urlencoded ONLY, NOT JSON
+
+// URL / method / path
+const url = c.req.url
+const method = c.req.method
+const path = c.req.path
+
+// Low-level Request (when you need it)
+const headers = c.req.raw.headers
+const body = c.req.raw.body            // ReadableStream
+const signal = c.req.raw.signal        // AbortSignal
+```
+
+## Middleware
+
+Signature is `(c: Context, next: Next) => Promise<void | Response>`. `next` MUST be awaited.
+
+```ts
+// Inline
+app.use(async (c, next) => {
+  const t0 = Date.now()
+  await next()
+  c.header('x-duration', String(Date.now() - t0))
+})
+
+// Typed via createMiddleware<Env> - propagates Variables types
+import { createMiddleware } from 'hono/factory'
+
+type Env = { Variables: { user: { id: string } } }
+
+const auth = createMiddleware<Env>(async (c, next) => {
+  c.set('user', { id: 'u_123' })
+  await next()
+})
+
+const app = new Hono<Env>()
+app.use(auth)
+app.get('/', (c) => c.json({ id: c.get('user').id }))   // typed
+```
+
+## Built-in middleware (one import per name; never `hono/middleware` barrel)
+
+```ts
+import { logger } from 'hono/logger'
+import { cors } from 'hono/cors'
+import { csrf } from 'hono/csrf'
+import { secureHeaders } from 'hono/secure-headers'
+import { bodyLimit } from 'hono/body-limit'
+import { etag } from 'hono/etag'
+import { cache } from 'hono/cache'                  // Workers / Deno only
+import { jwt } from 'hono/jwt'
+import { basicAuth } from 'hono/basic-auth'
+import { bearerAuth } from 'hono/bearer-auth'
+import { compress } from 'hono/compress'             // Node / Bun / Deno - no-op on Workers
+import { trimTrailingSlash } from 'hono/trailing-slash'
+import { requestId } from 'hono/request-id'
+import { timing } from 'hono/timing'
+import { timeout } from 'hono/timeout'
+import { ipRestriction } from 'hono/ip-restriction'
+import { contextStorage } from 'hono/context-storage'
+import { combine } from 'hono/combine'
+import { methodOverride } from 'hono/method-override'
+```
+
+## Cookies (always via `hono/cookie`, NEVER `c.req.cookie`)
+
+```ts
+import { getCookie, setCookie, deleteCookie, getSignedCookie, setSignedCookie } from 'hono/cookie'
+
+const session = getCookie(c, 'session')
+setCookie(c, 'session', token, {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'Lax',
+  path: '/',
+  maxAge: 60 * 60 * 24 * 7,
+})
+deleteCookie(c, 'session', { path: '/' })
+```
+
+## Runtime detection (when needed)
+
+```ts
+import { getRuntimeKey } from 'hono/adapter'
+
+const runtime = getRuntimeKey()   // 'workers' | 'bun' | 'deno' | 'node' | 'edge-light' | 'lagon' | 'fastly' | 'other'
+```
+
+## Dev helpers (do not import in production paths)
+
+```ts
+import { showRoutes, getRouterName } from 'hono/dev'
+showRoutes(app, { verbose: true })   // logs the route table at boot
+```
+
+## `c.json()` always - never bare `new Response()` in RPC routes
+
+```ts
+// CORRECT - RPC client sees the typed JSON shape
+app.get('/data', (c) => c.json({ x: 1 }))
+
+// AVOID - RPC client sees `unknown` for .json()
+app.get('/data', () => new Response(JSON.stringify({ x: 1 })))
+```
+
+## Why these matter for LLM output
+
+Pre-2025 LLMs trained on Hono v3 emit `c.jsonT`, `c.stream`, `c.env()`, `c.req.cookie`, `app.showRoutes`, the `hono/middleware` barrel, `c.req.headers()` accessor methods, `hono/nextjs`, and `app.handleEvent`. All removed in v4.0.0 (2024-02). Pre-Hono LLMs trained on Express emit `res.json()`, `(req, res, next)`, `(err, req, res, next)`, `app.use(express.json())`, npm `cors`, `supertest`. None work.

@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+dist/
+build/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+.dev.vars
+
+# Internal research notes (used to build the plugin; not for public repo)
+research/

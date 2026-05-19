@@ -1,0 +1,1179 @@
+---
+description: "59 Hono v4 LLM regressions with BAD / CORRECT pairs. Catches Express-style leakage (missing return, res.json(), (req,res,next), (err,req,res,next), bodyParser, npm cors, supertest, c.req.body, c.req.parseBody for JSON, body-consumed-twice, untyped c.x = inline assignments), v3-era removed APIs (c.jsonT, c.streamText/c.stream on Context, app.handleEvent, c.req.cookie, c.env() function call, app.showRoutes, app.head, hono/nextjs, hono/middleware barrel, HonoRequest accessor methods, LambdaFunctionUrlRequestContext, FC implicit children), TypeScript/RPC inference mistakes (no Bindings/Variables generics, unchained route definitions, unchained sub-app routes, Rails-style controller passing Context, zValidator placed before route handler, c.notFound() breaking client types, raw new Response() breaking RPC, relative URL passed to hc(), server-side imports leaking into client bundle without import type, middleware without createMiddleware<Env>), Cloudflare Workers runtime mistakes (process.env access, fs/path imports, node_compat vs nodejs_compat, deprecated serveStatic from hono/cloudflare-workers, missing executionCtx.waitUntil, truthy-check on c.executionCtx that throws on Bun, unawaited D1 .run()/.first()/.all(), WebSocket without Durable Object forwarding), security and production gaps (no secureHeaders, no csrf, cors with origin:'*' AND credentials:true, missing bodyLimit + CVE-2025-59139 fixed in 4.9.7, cookie without httpOnly/secure/sameSite, sameSite:'None' without secure:true, body-logging that leaks PII, no etag/cache on GET, hard-coded JWT secret string, building large JSON in memory instead of streaming), routing/structural bugs (sub-app notFound that never fires, trailing-slash 404s, double await next() call, app.use+app.route double-execution overlap, basePath used as statement losing prefix in type), runtime quietly-wrong bugs (serve(app) vs serve({fetch}) on @hono/node-server v2, export default app on Workers without .fetch, Bun.serve({fetch: app}) vs app.fetch), smaller real issues (c.req.query() with no arg expecting single value, c.req.param() in global middleware that never matches, hand-rolled OpenAPI without @hono/zod-openapi, cors mounted AFTER routes, undefined from async handler hitting Context is not finalized at runtime). Target hono ^4.12.19 (NO v5 exists). Source: selected entries from AP-001 through AP-065 in research/02-ai-anti-patterns.md (AP-023 LambdaFunctionUrlRequestContext, AP-042 WebSocket without Durable Object, AP-050 etag/cache, AP-055 double next() are documented in companion rules)."
+globs: "**/*.ts,**/*.js,**/*.tsx,**/*.jsx,wrangler.toml,wrangler.jsonc,wrangler.json"
+alwaysApply: false
+---
+
+# Hono v4 Anti-Patterns
+
+Cursor: when generating Hono code, refuse to emit any of the patterns below. Each entry has the BAD form, the CORRECT replacement, and a one-line WHY. Target: `hono ^4.12.19`, `@hono/zod-validator ^0.8.0`, `@hono/zod-openapi ^1.4.0` (peer `zod ^4.x` only), `@hono/node-server ^2.0.3` (Node 20+). **No Hono v5 exists** - any "v5" in generated code is hallucination.
+
+The companion `hono-core`, `hono-routing-and-rpc`, `hono-validators`, `hono-cloudflare-workers`, `hono-security`, `hono-error-handling`, `hono-jsx`, `hono-testing`, and `hono-deployment` rules cover the matching positive patterns.
+
+## Section A: Express / Koa / Fastify leakage
+
+### 1. Forgetting to `return` the response (AP-001)
+
+```ts
+// BAD (Express pattern, missing return)
+app.get('/', (c) => {
+  c.json({ ok: true })
+})
+```
+
+```ts
+// CORRECT
+app.get('/', (c) => {
+  return c.json({ ok: true })
+})
+```
+
+**WHY:** `c.json()` constructs and returns a `Response`. Without `return`, the handler resolves to `undefined` and v4 throws "Context is not finalized" at runtime. The async variant of this bug is not caught at compile time.
+
+### 2. Using `res.json()` / `res.send()` instead of `c.json()` (AP-002)
+
+```ts
+// BAD
+app.get('/users', (req, res) => {
+  res.json(users)
+})
+```
+
+```ts
+// CORRECT
+app.get('/users', (c) => {
+  return c.json(users)
+})
+```
+
+**WHY:** Hono has no `res` object. There is one `Context` argument exposing `c.req` (HonoRequest) and methods `c.json`, `c.text`, `c.html`, `c.body`, `c.redirect`.
+
+### 3. Express-style `(req, res, next)` middleware signature (AP-003)
+
+```ts
+// BAD
+app.use((req, res, next) => {
+  console.log(req.url)
+  next()
+})
+```
+
+```ts
+// CORRECT
+app.use(async (c, next) => {
+  console.log(c.req.url)
+  await next()
+})
+```
+
+**WHY:** Hono middleware is `(c: Context, next: Next) => Promise<void | Response>`. `next` MUST be awaited.
+
+### 4. Express-style 4-arg error middleware `(err, req, res, next)` (AP-004)
+
+```ts
+// BAD
+app.use((err, req, res, next) => {
+  res.status(500).json({ error: err.message })
+})
+```
+
+```ts
+// CORRECT
+import { HTTPException } from 'hono/http-exception'
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse()
+  console.error(err)
+  return c.json({ error: 'Internal Server Error' }, 500)
+})
+```
+
+**WHY:** Hono has no `(err, req, res, next)` shape. Errors go through `app.onError` and `HTTPException`.
+
+### 5. `app.use(express.json())`-style body parser (AP-005)
+
+```ts
+// BAD
+app.use(express.json())
+app.use(bodyParser.json())
+```
+
+```ts
+// CORRECT
+app.post('/', async (c) => {
+  const body = await c.req.json()
+  return c.json({ received: body })
+})
+```
+
+**WHY:** Hono parses bodies on demand: `c.req.json()`, `c.req.text()`, `c.req.parseBody()` (form only), `c.req.arrayBuffer()`, `c.req.formData()`. No global body parser exists.
+
+### 6. `app.use(cors())` from the npm `cors` package (AP-006)
+
+```ts
+// BAD
+import cors from 'cors'
+app.use(cors())
+```
+
+```ts
+// CORRECT
+import { cors } from 'hono/cors'
+app.use('/api/*', cors({ origin: 'https://example.com', credentials: true }))
+```
+
+**WHY:** The npm `cors` package is Express middleware and will not work. Hono ships `hono/cors`.
+
+### 7. Awaiting `c.req.json()` without try/catch (AP-007)
+
+```ts
+// BAD
+app.post('/users', async (c) => {
+  const body = await c.req.json()   // SyntaxError on malformed JSON -> 500
+  return c.json(body)
+})
+```
+
+```ts
+// CORRECT (validator-first, preferred)
+import { zValidator } from '@hono/zod-validator'
+import { z } from 'zod'
+
+app.post('/users', zValidator('json', z.object({ name: z.string() })), (c) => {
+  return c.json(c.req.valid('json'))
+})
+```
+
+```ts
+// CORRECT (manual, with proper status)
+import { HTTPException } from 'hono/http-exception'
+
+app.post('/users', async (c) => {
+  let body: unknown
+  try { body = await c.req.json() }
+  catch { throw new HTTPException(400, { message: 'Invalid JSON body' }) }
+  return c.json(body)
+})
+```
+
+**WHY:** `c.req.json()` throws `SyntaxError` on null/empty/malformed bodies. Unhandled surfaces as 500 instead of 400.
+
+### 8. `c.req.body` as if it were already parsed (AP-008)
+
+```ts
+// BAD
+app.post('/echo', (c) => {
+  return c.json(c.req.body)   // ReadableStream, not parsed body
+})
+```
+
+```ts
+// CORRECT
+app.post('/echo', async (c) => {
+  return c.json(await c.req.json())
+})
+```
+
+**WHY:** `c.req.raw.body` is the underlying `ReadableStream` (Fetch spec). Use the typed accessors.
+
+### 9. Using `parseBody()` for JSON (AP-009)
+
+```ts
+// BAD
+app.post('/x', async (c) => {
+  const body = await c.req.parseBody()   // returns {} for application/json
+  return c.json(body)
+})
+```
+
+```ts
+// CORRECT
+app.post('/x', async (c) => {
+  return c.json(await c.req.json())
+})
+```
+
+**WHY:** `parseBody()` only handles `multipart/form-data` and `application/x-www-form-urlencoded`. Not JSON.
+
+### 10. Calling `c.req.text()` then `c.req.json()` (AP-010)
+
+```ts
+// BAD
+const raw = await c.req.text()
+const parsed = await c.req.json()   // throws: body already consumed
+```
+
+```ts
+// CORRECT
+const raw = await c.req.text()
+const parsed = JSON.parse(raw)
+```
+
+**WHY:** Request body is a stream and can only be consumed once.
+
+### 11. Mutating context with assignment instead of `c.set()` / `c.get()` (AP-011)
+
+```ts
+// BAD
+app.use(async (c, next) => {
+  c.userId = 'u_123'   // untyped, breaks RPC
+  await next()
+})
+```
+
+```ts
+// CORRECT
+type Variables = { userId: string }
+const app = new Hono<{ Variables: Variables }>()
+
+app.use(async (c, next) => {
+  c.set('userId', 'u_123')
+  await next()
+})
+app.get('/', (c) => c.json({ id: c.get('userId') }))
+```
+
+**WHY:** `c.set` / `c.get` are the typed API for per-request state. Direct assignment breaks the type system.
+
+### 12. Reaching for `supertest` (AP-012)
+
+```ts
+// BAD
+import request from 'supertest'
+request(app).get('/').expect(200)   // supertest needs a Node server
+```
+
+```ts
+// CORRECT (option A: raw request)
+const res = await app.request('/')
+expect(res.status).toBe(200)
+
+// CORRECT (option B: typed test client)
+import { testClient } from 'hono/testing'
+const client = testClient(app)
+const res = await client.users.$get()
+```
+
+**WHY:** Hono apps are `(req: Request) => Response`. `app.request()` and `testClient(app)` work in every runtime, no server.
+
+## Section B: v3-era patterns still emitted by LLMs
+
+Hono v4.0.0 shipped 2024-02 and removed many APIs. The maintainers filed Issues #3906 and #4812 explicitly because LLMs keep emitting v3 code.
+
+### 13. `c.jsonT()` instead of `c.json()` (AP-013)
+
+```ts
+// BAD
+return c.jsonT({ ok: true })
+```
+
+```ts
+// CORRECT
+return c.json({ ok: true })
+```
+
+**WHY:** `c.jsonT()` was the v3 typed variant. Removed in v4; `c.json()` carries types.
+
+### 14. `c.stream()` / `c.streamText()` as Context methods (AP-014)
+
+```ts
+// BAD
+return c.streamText(async (stream) => { await stream.write('hi') })
+```
+
+```ts
+// CORRECT
+import { streamText } from 'hono/streaming'
+
+app.get('/', (c) => streamText(c, async (stream) => {
+  await stream.write('hi')
+}))
+```
+
+**WHY:** v4 moved streaming helpers from Context into `hono/streaming` (`stream`, `streamText`, `streamSSE`).
+
+### 15. `app.handleEvent()` on Workers (AP-015)
+
+```ts
+// BAD
+addEventListener('fetch', (event) => app.handleEvent(event))
+```
+
+```ts
+// CORRECT
+export default { fetch: app.fetch }
+```
+
+**WHY:** `addEventListener('fetch', ...)` is legacy Service Worker syntax. Modern Workers use ES Modules. `app.handleEvent` was removed in v4.
+
+### 16. `c.req.cookie('name')` instead of `getCookie(c, 'name')` (AP-016)
+
+```ts
+// BAD
+const v = c.req.cookie('session')
+```
+
+```ts
+// CORRECT
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
+const v = getCookie(c, 'session')
+```
+
+**WHY:** v4 removed `c.req.cookie()`. Use helpers from `hono/cookie`.
+
+### 17. `c.env()` function-call form (AP-017)
+
+```ts
+// BAD
+const runtime = c.env()
+```
+
+```ts
+// CORRECT
+import { getRuntimeKey } from 'hono/adapter'
+const runtime = getRuntimeKey()   // 'workers' | 'bun' | 'deno' | 'node' | ...
+```
+
+**WHY:** `c.env` is an object of bindings, not a function. For runtime detection use `getRuntimeKey()` from `hono/adapter`.
+
+### 18. `app.showRoutes()` / `app.routerName` (AP-018)
+
+```ts
+// BAD
+app.showRoutes()
+console.log(app.routerName)
+```
+
+```ts
+// CORRECT
+import { showRoutes, getRouterName } from 'hono/dev'
+showRoutes(app, { verbose: true })
+console.log(getRouterName(app))
+```
+
+**WHY:** v4 moved both to `hono/dev` to keep dev-only code out of production bundles.
+
+### 19. `hono/nextjs` import (AP-020)
+
+```ts
+// BAD
+import { handle } from 'hono/nextjs'
+```
+
+```ts
+// CORRECT
+import { handle } from 'hono/vercel'
+```
+
+**WHY:** `hono/nextjs` was removed; the equivalent adapter is `hono/vercel`.
+
+### 20. `hono/middleware` barrel import (AP-021)
+
+```ts
+// BAD
+import { logger, cors, bearerAuth } from 'hono/middleware'
+```
+
+```ts
+// CORRECT
+import { logger } from 'hono/logger'
+import { cors } from 'hono/cors'
+import { bearerAuth } from 'hono/bearer-auth'
+```
+
+**WHY:** Built-in middleware are individually exported under their own subpaths for tree-shaking.
+
+### 21. Removed `HonoRequest` accessor methods (AP-022)
+
+```ts
+// BAD
+c.req.headers()
+c.req.body()
+c.req.signal()
+```
+
+```ts
+// CORRECT
+c.req.raw.headers
+c.req.raw.body
+c.req.raw.signal
+```
+
+**WHY:** For low-level Request properties go through `c.req.raw`.
+
+### 22. `FC` component receiving children automatically (AP-024)
+
+```ts
+// BAD
+import type { FC } from 'hono/jsx'
+const Layout: FC = (props) => <html><body>{props.children}</body></html>
+```
+
+```ts
+// CORRECT
+import type { PropsWithChildren } from 'hono/jsx'
+const Layout = ({ children }: PropsWithChildren) => (
+  <html><body>{children}</body></html>
+)
+```
+
+**WHY:** In v4, `FC` does not implicitly include children. Use `PropsWithChildren<P>`.
+
+### 23. `app.head(...)` route (AP-019)
+
+```ts
+// BAD
+app.head('/health', (c) => c.body(null, 200))
+```
+
+```ts
+// CORRECT
+app.get('/health', (c) => c.text('ok'))
+// HEAD is auto-derived from GET
+```
+
+**WHY:** `app.head` was removed in v4.
+
+## Section C: TypeScript and RPC inference
+
+### 24. `new Hono()` with no generics, then `c.env` accessed as `any` (AP-025)
+
+```ts
+// BAD
+const app = new Hono()
+app.get('/', (c) => c.json({ db: c.env.DB }))   // DB is any
+```
+
+```ts
+// CORRECT
+type Bindings = { DB: D1Database; JWT_SECRET: string }
+type Variables = { userId: string }
+
+const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+```
+
+**WHY:** Without generics, `c.env` is `{}`, `c.get`/`c.set` are unchecked, and RPC types cannot flow.
+
+### 25. Not chaining routes - breaks RPC type inference (AP-026)
+
+```ts
+// BAD
+const app = new Hono()
+app.get('/users', getUsersHandler)
+app.post('/users', createUserHandler)
+export type AppType = typeof app   // empty Hono on the client
+```
+
+```ts
+// CORRECT
+const app = new Hono()
+  .get('/users', (c) => c.json([] as User[]))
+  .post('/users', zValidator('json', userSchema), (c) =>
+    c.json(c.req.valid('json'), 201)
+  )
+
+export type AppType = typeof app
+```
+
+**WHY:** RPC type inference flows through the return value of each `.get`/`.post`/`.route` call. Statement form throws the type away. Most-cited RPC problem.
+
+### 26. Not chaining nested `app.route()` for sub-apps (AP-027)
+
+```ts
+// BAD
+const api = new Hono()
+api.route('/users', users)
+api.route('/posts', posts)
+export type ApiType = typeof api
+```
+
+```ts
+// CORRECT
+const api = new Hono()
+  .route('/users', users)
+  .route('/posts', posts)
+export type ApiType = typeof api
+```
+
+**WHY:** Same chaining rule applied to `route()`. Statement form drops the merged schema.
+
+### 27. Rails-style controller passing `Context` (AP-028)
+
+```ts
+// BAD
+// controllers/books.ts
+export const getBook = (c: Context) => {
+  const id = c.req.param('id')   // type: string | undefined
+  return c.json({ id })
+}
+// routes.ts
+app.get('/books/:id', getBook)
+```
+
+```ts
+// CORRECT (inline)
+app.get('/books/:id', (c) => {
+  const id = c.req.param('id')   // typed as string
+  return c.json({ id })
+})
+```
+
+```ts
+// CORRECT (factory)
+import { createFactory } from 'hono/factory'
+const factory = createFactory<{ Bindings: Bindings }>()
+export const getBook = factory.createHandlers((c) => {
+  const id = c.req.param('id')
+  return c.json({ id })
+})
+app.get('/books/:id', ...getBook)
+```
+
+**WHY:** Hono's Best Practices doc names this anti-pattern outright: generic `Context` loses path-param inference. Inline handlers or `factory.createHandlers()`.
+
+### 28. `zValidator` registered via `app.use` instead of as a route arg (AP-029)
+
+```ts
+// BAD
+app.use('/users', zValidator('json', schema))
+app.post('/users', (c) => {
+  const body = c.req.valid('json')   // TS error: 'json' not assignable to 'never'
+  return c.json(body)
+})
+```
+
+```ts
+// CORRECT
+app.post('/users', zValidator('json', schema), (c) => {
+  const body = c.req.valid('json')
+  return c.json(body)
+})
+```
+
+**WHY:** Validators contribute to the per-route type. As global middleware, inference breaks and `c.req.valid('json')` becomes `never`.
+
+### 29. `c.notFound()` in RPC-consumed routes (AP-030)
+
+```ts
+// BAD
+app.get('/user/:id', async (c) => {
+  const user = await getUser(c.req.param('id'))
+  if (!user) return c.notFound()   // RPC client cannot type this
+  return c.json(user)
+})
+```
+
+```ts
+// CORRECT
+app.get('/user/:id', async (c) => {
+  const user = await getUser(c.req.param('id'))
+  if (!user) return c.json({ error: 'not found' }, 404)
+  return c.json(user)
+})
+```
+
+**WHY:** `c.notFound()` is not type-inferred on the RPC client. Use `c.json(..., 404)`.
+
+### 30. `new Response(...)` instead of `c.json()` in RPC routes (AP-031)
+
+```ts
+// BAD
+app.get('/data', (c) =>
+  new Response(JSON.stringify({ x: 1 }), {
+    headers: { 'content-type': 'application/json' },
+  })
+)
+```
+
+```ts
+// CORRECT
+app.get('/data', (c) => c.json({ x: 1 }))
+```
+
+**WHY:** `c.json()` carries the typed body literal through the RPC type. Raw `Response` makes the client see `unknown`.
+
+### 31. RPC client passed a relative URL (AP-032)
+
+```ts
+// BAD
+const client = hc<AppType>('/')
+client.api.users.$url()   // throws at runtime
+```
+
+```ts
+// CORRECT
+const client = hc<AppType>('https://api.example.com')
+// or in the browser
+const client = hc<AppType>(window.location.origin)
+```
+
+**WHY:** `hc` needs an absolute URL for `$url()` to work.
+
+### 32. RPC server code leaks into client bundle (AP-033)
+
+```ts
+// BAD
+// client.ts
+import { type AppType, default as app } from '../server/app'   // value import drags db, fs into client
+import { hc } from 'hono/client'
+const client = hc<AppType>('https://api.example.com')
+```
+
+```ts
+// CORRECT
+// client.ts
+import type { AppType } from '../server/app'   // TYPE-ONLY import
+import { hc } from 'hono/client'
+const client = hc<AppType>('https://api.example.com')
+```
+
+**WHY:** `import type` is erased by the bundler. Value-imports drag server-only modules (db, fs, native deps) into the client and break the build. This is the #1 bundle-bloat pitfall.
+
+### 33. Middleware that sets a variable without `createMiddleware<Env>` (AP-034)
+
+```ts
+// BAD
+const auth = async (c, next) => {
+  c.set('user', await loadUser(c))
+  await next()
+}
+app.use(auth)
+app.get('/', (c) => c.json({ id: c.get('user').id }))   // c.get('user') is any
+```
+
+```ts
+// CORRECT
+import { createMiddleware } from 'hono/factory'
+
+type Env = { Variables: { user: { id: string; email: string } } }
+
+const auth = createMiddleware<Env>(async (c, next) => {
+  c.set('user', await loadUser(c))
+  await next()
+})
+
+const app = new Hono<Env>()
+app.use(auth)
+```
+
+**WHY:** `createMiddleware<Env>` propagates Variables types. Hono's type system is "optimistic": `c.get('user')` will be typed everywhere even on routes where `auth` was never registered. Discipline matters.
+
+## Section D: Cloudflare Workers runtime
+
+### 34. `process.env.X` in Workers code (AP-035)
+
+```ts
+// BAD
+app.get('/', (c) => c.json({ key: process.env.JWT_SECRET }))
+```
+
+```ts
+// CORRECT
+type Bindings = { JWT_SECRET: string }
+const app = new Hono<{ Bindings: Bindings }>()
+app.get('/', (c) => c.json({ key: c.env.JWT_SECRET }))
+```
+
+**WHY:** Workers does not expose env vars on `process.env` by default. Even with `nodejs_compat_populate_process_env`, `c.env` is the portable Hono-idiomatic path.
+
+### 35. Node-only APIs (`fs`, `path`) inside a Worker (AP-036)
+
+```ts
+// BAD
+import fs from 'fs'
+import path from 'path'
+app.get('/', (c) => c.text(fs.readFileSync(path.join(__dirname, 'data.txt'), 'utf8')))
+```
+
+```ts
+// CORRECT
+type Bindings = { ASSETS: Fetcher }
+const app = new Hono<{ Bindings: Bindings }>()
+app.get('/data.txt', (c) => c.env.ASSETS.fetch(new Request('https://x/data.txt')))
+```
+
+**WHY:** Workers has no filesystem. `nodejs_compat` shims `fs` to stubs. Static files go through Cloudflare Static Assets.
+
+### 36. Wrong `compatibility_flags` (`node_compat`) (AP-037)
+
+```toml
+# BAD - wrangler.toml
+compatibility_date = "2023-01-01"
+compatibility_flags = ["node_compat"]   # old flag name
+```
+
+```jsonc
+// CORRECT - wrangler.jsonc (preferred over .toml in 2026)
+{
+  "name": "my-worker",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"]
+}
+```
+
+**WHY:** The legacy flag was `node_compat`; the supported flag is `nodejs_compat`. Full Node compat needs `compatibility_date >= 2024-09-23`.
+
+### 37. `serveStatic` from `hono/cloudflare-workers` (AP-038)
+
+```ts
+// BAD - deprecated since v4.3.0
+import { serveStatic } from 'hono/cloudflare-workers'
+import manifest from '__STATIC_CONTENT_MANIFEST'
+app.use('/static/*', serveStatic({ root: './', manifest }))
+```
+
+```ts
+// CORRECT - Workers Static Assets binding
+// wrangler.jsonc:
+//   "assets": { "directory": "./public", "binding": "ASSETS" }
+
+type Bindings = { ASSETS: Fetcher }
+const app = new Hono<{ Bindings: Bindings }>()
+app.get('/static/*', (c) => c.env.ASSETS.fetch(c.req.raw))
+```
+
+**WHY:** Workers Sites (backed `serveStatic`) is deprecated. Hono filed Issue #2580 to deprecate the helper.
+
+### 38. Missing `c.executionCtx.waitUntil()` for fire-and-forget (AP-039)
+
+```ts
+// BAD
+app.post('/event', async (c) => {
+  const body = await c.req.json()
+  void sendAnalytics(body)   // worker may terminate before this finishes
+  return c.json({ ok: true })
+})
+```
+
+```ts
+// CORRECT
+app.post('/event', async (c) => {
+  const body = await c.req.json()
+  c.executionCtx.waitUntil(sendAnalytics(body))
+  return c.json({ ok: true })
+})
+```
+
+**WHY:** Workers kill the request context as soon as the Response is returned. `waitUntil` keeps the worker alive until the promise settles.
+
+### 39. Truthy-check on `c.executionCtx` (AP-040)
+
+```ts
+// BAD
+if (c.executionCtx) {   // getter THROWS, not returns undefined
+  c.executionCtx.waitUntil(p)
+}
+```
+
+```ts
+// CORRECT
+try {
+  c.executionCtx.waitUntil(p)
+} catch {
+  // runtime has no executionCtx (Bun.serve, plain Node, Next.js App Router)
+  void p
+}
+```
+
+**WHY:** `executionCtx` is a throwing getter. Truthy-check crashes on Bun and Next.js App Router.
+
+### 40. Forgetting to `await` D1 statement execution (AP-041)
+
+```ts
+// BAD
+app.post('/users', async (c) => {
+  const body = await c.req.json()
+  c.env.DB.prepare('INSERT INTO users (name) VALUES (?)').bind(body.name).run()   // not awaited
+  return c.json({ ok: true })
+})
+```
+
+```ts
+// CORRECT
+app.post('/users', async (c) => {
+  const body = await c.req.json()
+  await c.env.DB.prepare('INSERT INTO users (name) VALUES (?)').bind(body.name).run()
+  return c.json({ ok: true })
+})
+```
+
+**WHY:** `.run()`, `.first()`, `.all()` return Promises. Unawaited inserts may be cancelled when the worker terminates after Response.
+
+## Section E: Security and production
+
+### 41. No `secureHeaders()` middleware (AP-043)
+
+```ts
+// BAD
+const app = new Hono()
+app.use('*', cors())   // CORS but no security headers
+```
+
+```ts
+// CORRECT
+import { secureHeaders } from 'hono/secure-headers'
+import { cors } from 'hono/cors'
+
+app.use('*', secureHeaders())
+app.use('/api/*', cors({ origin: 'https://example.com' }))
+```
+
+**WHY:** `secureHeaders()` sets X-Frame-Options, X-Content-Type-Options, Strict-Transport-Security, COOP/CORP, Referrer-Policy, Permissions-Policy. LLM output rarely includes it.
+
+### 42. No CSRF middleware on state-changing routes (AP-044)
+
+```ts
+// BAD
+app.post('/api/transfer', transferMoney)   // accepts any Origin
+```
+
+```ts
+// CORRECT
+import { csrf } from 'hono/csrf'
+app.use('/api/*', csrf({ origin: 'https://example.com' }))
+app.post('/api/transfer', transferMoney)
+```
+
+**WHY:** Cookie-auth without CSRF is textbook-vulnerable. `hono/csrf` validates Origin / Sec-Fetch-Site for cookie-authenticated mutations.
+
+### 43. `cors({ origin: '*', credentials: true })` (AP-045)
+
+```ts
+// BAD
+app.use(cors({ origin: '*', credentials: true }))
+```
+
+```ts
+// CORRECT
+const allowed = ['https://example.com', 'https://app.example.com']
+app.use(cors({
+  origin: (origin) => allowed.includes(origin) ? origin : null,
+  credentials: true,
+}))
+```
+
+**WHY:** CORS spec forbids wildcard + credentials. Browsers silently drop `Access-Control-Allow-Origin: *` when credentials are enabled; AJAX fails with no clear error.
+
+### 44. Missing `bodyLimit()` on POST/PUT routes (AP-046)
+
+```ts
+// BAD
+app.post('/upload', async (c) => {
+  const body = await c.req.parseBody()   // attacker streams gigabytes
+  return c.json({ ok: true })
+})
+```
+
+```ts
+// CORRECT
+import { bodyLimit } from 'hono/body-limit'
+
+app.post('/upload',
+  bodyLimit({ maxSize: 10 * 1024 * 1024 }),   // 10 MB
+  async (c) => {
+    const body = await c.req.parseBody()
+    return c.json({ ok: true })
+  }
+)
+```
+
+**WHY:** Without `bodyLimit`, oversized payloads DoS the runtime. Pin `hono >= 4.9.7` for the CVE-2025-59139 / GHSA-92vj-g62v-jqhh fix (bodyLimit bypass when `Transfer-Encoding: chunked` was present alongside `Content-Length`). Pin `>= 4.12.16` for additional bodyLimit hardening against chunked / unknown-length requests. Recommended pin: `^4.12.19` (latest stable; covers both).
+
+### 45. Cookies without `httpOnly` / `secure` / `sameSite` (AP-047)
+
+```ts
+// BAD
+setCookie(c, 'session', token)
+```
+
+```ts
+// CORRECT
+setCookie(c, 'session', token, {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'Lax',
+  path: '/',
+  maxAge: 60 * 60 * 24 * 7,
+})
+```
+
+**WHY:** Auth cookies without `httpOnly` are exfiltrated by any XSS; without `secure` they leak over HTTP; without `sameSite` they are CSRF-vulnerable on older browsers.
+
+### 46. `sameSite: 'None'` without `secure: true` (AP-048)
+
+```ts
+// BAD
+setCookie(c, 'session', token, { sameSite: 'None' })
+```
+
+```ts
+// CORRECT
+setCookie(c, 'session', token, { sameSite: 'None', secure: true, httpOnly: true, path: '/' })
+```
+
+**WHY:** Browsers reject `SameSite=None` without `Secure`. The cookie is silently dropped.
+
+### 47. Logging request bodies (PII leak) (AP-049)
+
+```ts
+// BAD
+app.use(async (c, next) => {
+  const body = await c.req.json()
+  console.log('REQUEST', body)   // password / token / PII leak
+  await next()
+})
+```
+
+```ts
+// CORRECT - built-in logger only (method/path/status/time)
+import { logger } from 'hono/logger'
+app.use(logger())
+
+// If you need structured request logging, use a logger with redaction
+// (e.g. pino with redactPaths configured for req.body.password, etc.)
+```
+
+**WHY:** Hono's built-in `logger()` logs method/path/status/time only, which is safe. Wrapping it to capture bodies leaks passwords / JWTs / credit cards.
+
+### 48. JWT verification with a constant secret string (AP-051)
+
+```ts
+// BAD
+app.use('/api/*', jwt({ secret: 'supersecret' }))   // baked into bundle
+```
+
+```ts
+// CORRECT
+type Bindings = { JWT_SECRET: string }
+const app = new Hono<{ Bindings: Bindings }>()
+
+app.use('/api/*', async (c, next) => {
+  const middleware = jwt({ secret: c.env.JWT_SECRET, alg: 'HS256' })
+  return middleware(c, next)
+})
+```
+
+**WHY:** Constant secrets in source leak via bundle. On Workers, the secret must come from `c.env`. Wrap the factory per-request to pick up the binding.
+
+### 49. Building large JSON in memory (AP-052)
+
+```ts
+// BAD
+app.get('/export', async (c) => {
+  const rows = await db.all()   // 500k rows in memory; OOMs Workers 128MB cap
+  return c.json(rows)
+})
+```
+
+```ts
+// CORRECT
+import { streamText } from 'hono/streaming'
+
+app.get('/export', (c) =>
+  streamText(c, async (stream) => {
+    await stream.write('[')
+    let first = true
+    for await (const row of db.iter()) {
+      if (!first) await stream.write(',')
+      await stream.write(JSON.stringify(row))
+      first = false
+    }
+    await stream.write(']')
+  })
+)
+```
+
+**WHY:** Workers has a 128 MB memory cap. Buffering large result sets OOMs.
+
+## Section F: Routing and structural
+
+### 50. Sub-app `notFound` that never fires (AP-053)
+
+```ts
+// BAD
+const users = new Hono()
+users.notFound((c) => c.json({ error: 'no user route' }, 404))   // never fires
+const app = new Hono().route('/users', users)
+```
+
+```ts
+// CORRECT
+const app = new Hono()
+  .route('/users', users)
+  .notFound((c) => c.json({ error: 'not found' }, 404))
+```
+
+**WHY:** Only the top-level `notFound` handler is called. Sub-app `notFound` is documented dead code.
+
+### 51. Trailing-slash inconsistency (AP-054)
+
+```ts
+// BAD
+app.get('/users', usersHandler)
+// Client requests /users/ -> 404
+```
+
+```ts
+// CORRECT
+import { trimTrailingSlash } from 'hono/trailing-slash'
+app.use(trimTrailingSlash())
+app.get('/users', usersHandler)
+```
+
+**WHY:** Hono treats `/users` and `/users/` as different routes by default.
+
+### 52. `app.use(path, mw)` + `app.route(path, sub)` overlap (AP-056)
+
+```ts
+// BAD - middleware fires twice on /api/*
+app.use('/api', authMiddleware)
+app.route('/api', apiApp)
+```
+
+```ts
+// CORRECT - mount middleware INSIDE the sub-app
+apiApp.use('*', authMiddleware)
+app.route('/api', apiApp)
+```
+
+**WHY:** When `app.use(prefix, mw)` overlaps with `app.route(prefix, subApp)`, the middleware fires both on the parent's prefix match AND when the sub-app re-evaluates.
+
+### 53. `app.basePath('/api')` as a statement (AP-057)
+
+```ts
+// BAD
+const api = new Hono()
+api.basePath('/api')   // returns a new Hono; the prefix is THROWN AWAY
+api.get('/users', ...)
+```
+
+```ts
+// CORRECT
+const api = new Hono()
+  .basePath('/api')
+  .get('/users', ...)
+export type ApiType = typeof api
+```
+
+**WHY:** `basePath` is immutable; it returns a NEW Hono with the prefix baked into its type.
+
+## Section G: Runtime quietly-wrong
+
+### 54. `serve(app)` instead of `serve({ fetch: app.fetch })` on Node (AP-058)
+
+```ts
+// BAD
+import { serve } from '@hono/node-server'
+serve(app)
+```
+
+```ts
+// CORRECT
+import { serve } from '@hono/node-server'
+serve({ fetch: app.fetch, port: 3000 })
+```
+
+**WHY:** Canonical signature is `serve({ fetch, port })`. `@hono/node-server` v2 requires Node 20+ and dropped the bundled `/vercel` adapter.
+
+### 55. `export default app` for Workers (AP-059)
+
+```ts
+// BAD
+const app = new Hono()
+export default app   // Workers expects { fetch }
+```
+
+```ts
+// CORRECT
+const app = new Hono()
+export default {
+  fetch: app.fetch,
+  // sibling handlers go here:
+  scheduled: async (event, env, ctx) => { /* ... */ },
+  queue: async (batch, env, ctx) => { /* ... */ },
+}
+```
+
+**WHY:** A Worker module must export `{ fetch }`. The ES Module form leaves room for `scheduled` / `queue` / `email` siblings.
+
+### 56. `Bun.serve({ fetch: app })` (AP-060)
+
+```ts
+// BAD
+Bun.serve({ port: 3000, fetch: app })   // type-mismatched
+```
+
+```ts
+// CORRECT
+Bun.serve({ port: 3000, fetch: app.fetch })
+```
+
+**WHY:** Bun's `serve` expects a `(req) => Response` function. `app.fetch` is that function; `app` is the Hono instance.
+
+## Section H: Smaller real issues
+
+### 57. `cors()` mounted AFTER routes (AP-064)
+
+```ts
+// BAD
+app.get('/api/users', handler)
+app.use('*', cors())   // never matches; routes already responded
+```
+
+```ts
+// CORRECT
+app.use('*', cors())
+app.get('/api/users', handler)
+```
+
+**WHY:** Hono middleware runs in registration order. Middleware registered after a matching route does not run for that route.
+
+### 58. Hand-rolled OpenAPI without `@hono/zod-openapi` (AP-063)
+
+```ts
+// BAD
+app.post('/users', zValidator('json', schema), handler)
+app.get('/openapi.json', (c) => c.json(handcraftedOpenAPI))
+```
+
+```ts
+// CORRECT
+import { OpenAPIHono, createRoute, z } from '@hono/zod-openapi'
+
+const app = new OpenAPIHono()
+const route = createRoute({
+  method: 'post',
+  path: '/users',
+  request: { body: { content: { 'application/json': { schema } } } },
+  responses: { 201: { description: 'created', content: { 'application/json': { schema } } } },
+})
+app.openapi(route, handler)
+app.doc('/openapi.json', { openapi: '3.1.0', info: { title: 'api', version: '1' } })
+```
+
+**WHY:** `@hono/zod-openapi` derives both runtime validation AND the OpenAPI doc from one schema. **Important pin gotcha:** `@hono/zod-openapi ^1.4.0` peers on `zod ^4.0.0` ONLY - a project pinned to zod 3.x cannot use it.
+
+### 59. `c.req.param('id')` in global middleware (AP-062)
+
+```ts
+// BAD
+app.use('*', async (c, next) => {
+  const id = c.req.param('id')   // typed string, undefined at runtime on non-matching routes
+  await next()
+})
+```
+
+```ts
+// CORRECT - read params inside the route handler
+app.get('/users/:id', (c) => {
+  const id = c.req.param('id')   // safely typed and present
+  return c.json({ id })
+})
+```
+
+**WHY:** Global middleware runs on all routes; `c.req.param('id')` is undefined wherever `:id` is not in the path. Type system does not catch this.
+
+## Why these matter
+
+Hono's own maintainers filed Issue #3906 ("llm.txt file") and Issue #4812 ("Official AI Agent Skill for Hono") explicitly because "LLMs have basically no knowledge of how the latest Hono works." Pre-2025 training data is v3-era. Every entry above is sourced to a Hono GitHub issue, MIGRATION.md entry, security advisory, or maintainer statement; see `research/02-ai-anti-patterns.md` for AP-### attribution.

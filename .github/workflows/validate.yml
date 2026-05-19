@@ -1,0 +1,18 @@
+name: Validate Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run plugin validation
+        run: |
+          chmod +x tests/validation/validate-plugin.sh
+          ./tests/validation/validate-plugin.sh
